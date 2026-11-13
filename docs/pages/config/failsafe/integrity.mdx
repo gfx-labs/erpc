@@ -599,6 +599,8 @@ integrity:
 
 ### Edge cases & gotchas
 
+For full block transaction views, conflicting case spellings are decoded in lexical key order. For example, a string `transactionindex` is applied after `transactionIndex`. See `TestTxFromObjectParity` in `architecture/evm/integrity`.
+
 1. **Opt-in means opt-in.** No `integrity:` block ⇒ zero data-integrity checks (Layer 1 enforcement still runs). Deploying this version changes nothing until you add the block.
 2. **Recompute checks skip rather than false-flag** — *almost always*. A header/receipt with a field the reference encoder doesn't know, a system/deposit tx, or a hashes-only block response is skipped, never rejected. The one case the skip-guard can't catch is #6.
 3. **Continuity never fetches.** `parentHashLinkage`/`hashStability` only compare against blocks already observed (bounded per-network `number→hash` store); an unseen parent skips the check.
