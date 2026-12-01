@@ -140,6 +140,9 @@ func HandleUpstreamPostForward(ctx context.Context, n common.Network, u common.U
 	}
 	if methodLower == "eth_call" {
 		upstreamPostForward_eth_call(u, rq, rs, re)
+		if checked, err := rejectNullCallResult(ctx, rq, rs, re); err != nil {
+			return checked, err
+		}
 	}
 
 	// For all other methods, skip validation if there's already an error
