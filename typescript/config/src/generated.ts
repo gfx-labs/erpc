@@ -2200,6 +2200,10 @@ export interface EvmChainTrackerConfig {
  */
 export interface EvmLeaderFetchConfig {
   /**
+   * FullBlocks asks for transactions in the leader's latest polls to seed the response cache.
+   */
+  fullBlocks?: boolean;
+  /**
    * Enabled turns the leader fetch on. Default false. Needs a shared-state
    * connector that grants leases and fans out messages (memory, redis);
    * with any other the network logs a warning and runs its own clock.

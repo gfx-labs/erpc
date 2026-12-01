@@ -117,6 +117,7 @@ not writable by others.
 |---|---|---|---|
 | `evm.chainTracker.leaderFetch` | object | unset (off) | Unset or `enabled: false`: every replica runs its own clock, no behaviour change. |
 | `leaderFetch.enabled` | bool | `false` | Needs a shared-state connector with leases and fan-out (`redis`; `memory` works within one process). Any other connector logs a warning and the network runs its own clock. |
+| `leaderFetch.fullBlocks` | bool | `false` | With a response cache, the leader requests transactions in the existing latest poll rather than issuing a second call. An accepted result seeds full and hashes-only blocks by number and hash under the matching cache policies. Share the response cache for fleet-wide hits. |
 | `leaderFetch.leaseTtl` | Duration | `3s` ([`DefaultLeaderFetchLeaseTtl`](https://github.com/erpc/erpc/blob/main/common/defaults.go#L2736)) | A dead leader is replaced within it plus one pass (`leaseTtl / 3`). Minimum `100ms`. |
 | `leaderFetch.minStaleAfter` | Duration | `5s` ([`DefaultLeaderFetchMinStaleAfter`](https://github.com/erpc/erpc/blob/main/common/defaults.go#L2740)) | Floor of a follower's wait for the leader's next head before its own clock runs: `max(3 × block time, minStaleAfter)`. |
 
@@ -138,6 +139,8 @@ When replicas compete for multiple network leases, each network independently ra
    only replaces the block clock's polling.
 6. **Disabled** (`TestLeaderFetch_DisabledEveryInstanceFetches`): no goroutine, no channel,
    no lease; the clock's code path is unchanged.
+
+7. **Full blocks** (`TestFullBlockPoll`): only the hashes-only block goes on the leader channel. Follower fallback polls, finalized polls and held-block fetches do not request transaction bodies.
 
 ### Observability
 

@@ -3263,6 +3263,8 @@ type EvmChainTrackerConfig struct {
 // parent-hash linkage of its pins. Fencing tokens drop a deposed leader's
 // late heads.
 type EvmLeaderFetchConfig struct {
+	// FullBlocks asks for transactions in the leader's latest polls to seed the response cache.
+	FullBlocks bool `yaml:"fullBlocks,omitempty" json:"fullBlocks,omitempty"`
 	// Enabled turns the leader fetch on. Default false. Needs a shared-state
 	// connector that grants leases and fans out messages (memory, redis);
 	// with any other the network logs a warning and runs its own clock.

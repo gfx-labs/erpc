@@ -93,17 +93,21 @@ func (n *Network) seedHeadBlock(u common.Upstream, sh evm.SourceHeader) {
 	if n.cacheDal == nil {
 		return
 	}
-	jrr, err := common.NewJsonRpcResponseFromBytes([]byte("1"), sh.Raw(), nil)
+	n.seedBlockResponse(u, "eth_getBlockByNumber", fmt.Sprintf("0x%x", sh.Cursor().Number), false, sh.Raw())
+}
+
+func (n *Network) seedBlockResponse(u common.Upstream, method, ref string, full bool, raw []byte) {
+	jrr, err := common.NewJsonRpcResponseFromBytes([]byte("1"), raw, nil)
 	if err != nil {
 		return
 	}
-	req := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x%x",false]}`, sh.Cursor().Number)))
+	req := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":%q,"params":[%q,%t]}`, method, ref, full)))
 	req.SetNetwork(n)
 	req.SetDirectives(&common.RequestDirectives{UpstreamPolicies: common.UpstreamPoliciesTracker})
 	resp := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrr)
 	resp.SetUpstream(u)
-	lg := n.logger.With().Str("method", "eth_getBlockByNumber").Logger()
-	n.storeInCache(n.appCtx, trace.SpanContext{}, &lg, "eth_getBlockByNumber", req, resp)
+	lg := n.logger.With().Str("method", method).Logger()
+	n.storeInCache(n.appCtx, trace.SpanContext{}, &lg, method, req, resp)
 }
 
 // sweep tries ups in order and returns the first non-empty answer check

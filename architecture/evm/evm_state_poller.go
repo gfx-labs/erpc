@@ -846,7 +846,7 @@ func (e *EvmStatePoller) FetchHeld(ctx context.Context, number uint64) common.He
 	defer cancel()
 	sent := time.Now()
 	a := common.HeadAnswer{Outcome: common.AskFetched, At: sent}
-	b, err := e.fetchBlock(ctx, "0x"+strconv.FormatUint(number, 16), common.UpstreamPoliciesHeadAsk)
+	b, err := e.fetchBlock(ctx, "0x"+strconv.FormatUint(number, 16), common.UpstreamPoliciesHeadAsk, nil)
 	switch {
 	case err != nil:
 		a.Err = err
@@ -1114,7 +1114,7 @@ func (e *EvmStatePoller) fetchLatest(ctx context.Context, f *headFetch) (header 
 	e.stateMu.RUnlock()
 	polled.Inc()
 	bound := e.pollSrc.Load()
-	b, err := e.fetchBlock(ctx, "latest", common.UpstreamPoliciesHeadAsk)
+	b, err := e.fetchBlock(ctx, "latest", common.UpstreamPoliciesHeadAsk, bound)
 	if err != nil || b.number == 0 {
 		if common.HasErrorCode(err, common.ErrCodeEndpointMissingData) {
 			e.logger.Debug().Err(err).Msg("upstream holds no latest block yet in evm state poller")
@@ -1148,6 +1148,9 @@ func (e *EvmStatePoller) fetchLatest(ctx context.Context, f *headFetch) (header 
 		f.toIntake = true
 		if e.deliverFetched(bound, f, b) {
 			header = b.header
+			if b.seed != nil {
+				b.seed(e.upstream, b.header, b.full)
+			}
 		}
 		counter := e.latestBlockShared.GetValue()
 		if counter >= b.number {
@@ -1923,7 +1926,7 @@ func (e *EvmStatePoller) fetchFinalized(ctx context.Context) (int64, error) {
 	polled.Inc()
 
 	// Actually fetch from upstream
-	b, err := e.fetchBlock(ctx, "finalized", common.UpstreamPoliciesTimeoutOnly)
+	b, err := e.fetchBlock(ctx, "finalized", common.UpstreamPoliciesTimeoutOnly, nil)
 	if err != nil || b.number == 0 {
 		// A node with no finalized tag can answer it as missing data, but
 		// so does a node that holds no block yet: only the first counts.
@@ -2527,6 +2530,8 @@ func (e *EvmStatePoller) answered(g *giveUp) {
 // that does not parse) for the counters, and its header past check 0, or
 // why it failed it.
 type polledBlock struct {
+	full              []byte
+	seed              FullBlockSeed
 	number, timestamp int64
 	header            SourceHeader
 	malformed         error
@@ -2535,11 +2540,20 @@ type polledBlock struct {
 // fetchBlock fetches the block at ref, a tag (latest, finalized) or a
 // number; policies are the probe's upstream policies. A zero number: the
 // answer was empty.
-func (e *EvmStatePoller) fetchBlock(ctx context.Context, ref string, policies common.UpstreamPolicies) (polledBlock, error) {
+func (e *EvmStatePoller) fetchBlock(ctx context.Context, ref string, policies common.UpstreamPolicies, src *pollSource) (polledBlock, error) {
+	var network common.Network
+	var seed FullBlockSeed
+	if src != nil {
+		if intake, ok := src.intake.(interface {
+			FullBlockSeed() (common.Network, FullBlockSeed)
+		}); ok {
+			network, seed = intake.FullBlockSeed()
+		}
+	}
 	pr := common.NewNormalizedRequest([]byte(
-		fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"eth_getBlockByNumber","params":["%s",false]}`, util.RandomID(), ref),
+		fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"eth_getBlockByNumber","params":["%s",%t]}`, util.RandomID(), ref, seed != nil),
 	))
-	pr.SetDirectives(&common.RequestDirectives{UpstreamPolicies: policies})
+	pr.SetDirectives(&common.RequestDirectives{UpstreamPolicies: policies, SkipInterpolation: seed != nil})
 	resp, err := e.upstream.Forward(ctx, pr, true, false)
 	if resp != nil {
 		defer resp.Release()
@@ -2561,11 +2575,23 @@ func (e *EvmStatePoller) fetchBlock(ctx context.Context, ref string, policies co
 
 	// resp is released on return.
 	raw := bytes.Clone(jrr.GetResultBytes())
+	var full []byte
+	if seed != nil {
+		pr.SetNetwork(network)
+		if err := validateIntegrity(ctx, network, e.upstream, pr, resp, "eth_getblockbynumber"); err != nil {
+			return polledBlock{}, err
+		}
+		full = raw
+		raw, err = hashesOnlyBlock(full)
+		if err != nil {
+			return polledBlock{}, err
+		}
+	}
 	h, ts, err := decodeChainHeader(raw)
 	if err == nil {
 		var ch *chainHeader
 		if ch, err = checkChainHeader(raw, h, ts); err == nil {
-			return polledBlock{number: int64(ch.number), timestamp: int64(ts), header: SourceHeader{ch}}, nil
+			return polledBlock{number: int64(ch.number), timestamp: int64(ts), header: SourceHeader{ch}, full: full, seed: seed}, nil
 		}
 		// A header whose number parses still feeds the counters.
 		if n, nerr := common.HexToInt64(h.Number); nerr == nil && n >= 0 {
