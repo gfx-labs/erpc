@@ -83,7 +83,7 @@ func (r *RedisConnector) PublishBlob(ctx context.Context, channel string, payloa
 	if err := r.checkReady(); err != nil {
 		return err
 	}
-	return r.client.Publish(ctx, "blob:"+channel, payload).Err()
+	return r.currentClient().Publish(ctx, "blob:"+channel, payload).Err()
 }
 
 // SubscribeBlob holds one subscription per call; go-redis resubscribes on
@@ -98,7 +98,7 @@ func (r *RedisConnector) SubscribeBlob(ctx context.Context, channel string) (<-c
 		for ctx.Err() == nil {
 			var ps *redis.PubSub
 			if r.checkReady() == nil {
-				ps = r.client.Subscribe(ctx, "blob:"+channel)
+				ps = r.currentClient().Subscribe(ctx, "blob:"+channel)
 			}
 			if ps != nil {
 				done := make(chan struct{})

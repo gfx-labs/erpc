@@ -155,7 +155,7 @@ func (r *RedisConnector) AcquireLease(ctx context.Context, key string, ttl time.
 		return nil, err
 	}
 	const script = `if redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', ARGV[2]) then return redis.call('INCR', KEYS[2]) else return 0 end`
-	epoch, err := r.client.Eval(ctx, script, []string{key, key + "/epoch"}, token, ttl.Milliseconds()).Int64()
+	epoch, err := r.currentClient().Eval(ctx, script, []string{key, key + "/epoch"}, token, ttl.Milliseconds()).Int64()
 	if err != nil {
 		return nil, fmt.Errorf("acquire lease %s: %w", key, err)
 	}
@@ -172,7 +172,7 @@ func (l *redisLease) Renew(ctx context.Context, ttl time.Duration) (bool, error)
 		return false, err
 	}
 	const script = `if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('PEXPIRE', KEYS[1], ARGV[2]) else return 0 end`
-	n, err := l.conn.client.Eval(ctx, script, []string{l.key}, l.token, ttl.Milliseconds()).Int()
+	n, err := l.conn.currentClient().Eval(ctx, script, []string{l.key}, l.token, ttl.Milliseconds()).Int()
 	if err != nil {
 		return false, fmt.Errorf("renew lease %s: %w", l.key, err)
 	}
@@ -184,7 +184,7 @@ func (l *redisLease) Release(ctx context.Context) error {
 		return err
 	}
 	const script = `if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end`
-	if err := l.conn.client.Eval(ctx, script, []string{l.key}, l.token).Err(); err != nil {
+	if err := l.conn.currentClient().Eval(ctx, script, []string{l.key}, l.token).Err(); err != nil {
 		return fmt.Errorf("release lease %s: %w", l.key, err)
 	}
 	return nil
