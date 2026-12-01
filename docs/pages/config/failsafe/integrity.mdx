@@ -625,6 +625,8 @@ For full block transaction views, conflicting case spellings are decoded in lexi
 7. **Continuity does not run on `eth_getBlockByHash`** (see [Why continuity is by-number only](#why-continuity-is-by-number-only)) — and a by-hash response never moves the pin. Earlier builds checked by-hash lookups too, which produced a large stream of rejects (mostly ending as `integrity_failed` client errors) whenever one upstream kept serving settled orphaned blocks to clients unwinding reorgs: the pin correctly said "not canonical", but since the request named the orphan hash, no upstream could satisfy the pinned fork.
 8. **Mainnet's PoS header constants start at the Merge.** `headerConsensusInvariants` skips the empty-ommers, zero-difficulty and zero-nonce assertions on chain 1 before block 15,537,394 (the first PoS block), and on any header whose `number` does not parse, rather than rejecting valid proof-of-work history. The blob-gas multiple assertion is independent of that boundary and skips when `blobGasUsed` is absent. Other chain profiles declare no activation block. <SourceLink file="architecture/evm/integrity/chain_architecture.go" /> <SourceLink file="architecture/evm/integrity/checks_consensus_header.go" />
 
+9. An honored integrity selector bypasses shared response caching and request multiplexing. Selectors ignored by the configured header mode do not affect sharing.
+
 ### Source code entry points
 
 - [`architecture/evm/integrity/`](https://github.com/erpc/erpc/blob/main/architecture/evm/integrity) — the check engine, catalog, levels, decode, resolver, history.

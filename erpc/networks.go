@@ -2877,6 +2877,8 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 
 	method, _ := req.Method()
 	lg := n.logger.With().Str("method", method).Interface("id", req.ID()).Str("ptr", fmt.Sprintf("%p", req)).Logger()
+	// An honored selector may change this request's checks, so its result must not be shared with requests using another integrity setting.
+	allowSharedResponse := !n.honorsIntegritySelector(req)
 
 	// Start a span for network forwarding
 	ctx, forwardSpan := common.StartSpan(ctx, "Network.Forward",
@@ -2976,7 +2978,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 	var mlx *Multiplexer
 	var resp *common.NormalizedResponse
 	var err error
-	if !selectorOn {
+	if allowSharedResponse && !selectorOn {
 		mlx, resp, err = n.handleMultiplexing(ctx, &lg, req, startTime)
 	}
 	if err != nil || resp != nil {
@@ -2998,7 +3000,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		defer n.cleanupMultiplexer(mlx)
 	}
 
-	if n.cacheDal != nil && !req.ShouldSkipCacheRead("") {
+	if n.cacheDal != nil && allowSharedResponse && !req.ShouldSkipCacheRead("") {
 		lg.Debug().Msgf("checking cache for request")
 		resp, err := n.cacheDal.Get(ctx, req)
 		if err != nil {
@@ -3973,7 +3975,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		// Skip Set so defaultAllow cannot admit those into the selector-shared
 		// store. Cache.Set still applies strategy × mark for stamped responses.
 		skipUnmarkedSelectorSet := selectorOn && resp.Cacheable() == nil
-		if n.cacheDal != nil && !uncached && !skipUnmarkedSelectorSet && !(tagReads && servesAnotherBlock(ctx, req, resp)) {
+		if n.cacheDal != nil && allowSharedResponse && !uncached && !skipUnmarkedSelectorSet && !(tagReads && servesAnotherBlock(ctx, req, resp)) {
 			n.storeInCache(ctx, forwardSpan.SpanContext(), &lg, method, req, resp)
 		} else if skipUnmarkedSelectorSet {
 			lg.Debug().Msg("skipping cache write: unmarked response on selector-enabled network")
@@ -4666,6 +4668,22 @@ func eligibleLane(bounds []upstreamBlockBounds, bn int64) []string {
 		return nil
 	}
 	return eligible
+}
+
+// honorsIntegritySelector mirrors evm.resolveRequestSettings: a selector only applies with an integrity config whose headerMode is profiles or full.
+func (n *Network) honorsIntegritySelector(req *common.NormalizedRequest) bool {
+	if req == nil || n.cfg == nil || n.cfg.Integrity == nil {
+		return false
+	}
+	dirs := req.Directives()
+	if dirs == nil || strings.TrimSpace(dirs.IntegritySelector) == "" {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(n.cfg.Integrity.HeaderMode)) {
+	case common.IntegrityHeaderModeProfiles, common.IntegrityHeaderModeFull:
+		return true
+	}
+	return false
 }
 
 // multiplexKey derives the in-flight dedup identity for a request.
