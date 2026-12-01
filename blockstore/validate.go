@@ -33,6 +33,8 @@ type Header struct {
 	TxHashes []string
 	// TxListed: the header carries a transactions array.
 	TxListed bool
+	// FullTransactions is true for an array of transaction objects (including []).
+	FullTransactions bool
 }
 
 type rawHeader struct {
@@ -69,6 +71,7 @@ func ParseHeader(raw []byte) (*Header, error) {
 		ParentHash:       NormHash(r.ParentHash),
 		TransactionsRoot: NormHash(r.TransactionsRoot),
 		TxListed:         r.Transactions != nil,
+		FullTransactions: r.Transactions != nil,
 	}
 	if isHexLen(r.LogsBloom, 2*logfilter.BloomLen) {
 		h.LogsBloom, _ = common.HexToBytes(r.LogsBloom)
@@ -77,6 +80,7 @@ func ParseHeader(raw []byte) (*Header, error) {
 	for _, t := range r.Transactions {
 		var hash string
 		if len(t) > 0 && t[0] == '"' {
+			h.FullTransactions = false
 			if err := common.SonicCfg.Unmarshal(t, &hash); err != nil {
 				return nil, invalid("header transaction: %v", err)
 			}
@@ -90,7 +94,7 @@ func ParseHeader(raw []byte) (*Header, error) {
 			hash = obj.Hash
 		}
 		hash = NormHash(hash)
-		if hash == "" {
+		if !isHexLen(hash, 64) {
 			return nil, invalid("header transaction without hash")
 		}
 		if _, dup := seen[hash]; dup {
@@ -185,6 +189,11 @@ func ValidateReceipts(h *Header, raw []byte, checkBloom bool) error {
 				return invalid("receipt %d log %d does not belong to it", i, j)
 			}
 			idx, err := common.HexToInt64(l.LogIndex)
+			if l.BlockNumber != "" {
+				if n, err := common.HexToInt64(l.BlockNumber); err != nil || n != h.Number {
+					return invalid("receipt %d log %d number %q", i, j, l.BlockNumber)
+				}
+			}
 			if err != nil || idx <= prev {
 				return invalid("receipt %d log %d logIndex not increasing", i, j)
 			}

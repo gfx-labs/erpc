@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -231,16 +232,16 @@ func (s *fetchScheduler) toStore(cs *chainStore, kind blockstore.Kind, hash stri
 
 // LogsFill answers an eth_getLogs over an explicit hex range of at most
 // the fill's maxRange blocks, at or below the view's Head, from each
-// block's complete receipts: held by a tracker, else in the shared store.
-// Every block of the range must be pinned and its receipts checked; any
-// gap leaves ok false and the request goes upstream as before.
+// block's complete receipts. Below the pin window, resolve headers from
+// the finalized index or by number and validate receipts against them.
+// A gap or a reorg across the range leaves the whole request to upstream.
 func LogsFill(ctx context.Context, n common.Network, t *ChainTracker, f *logfilter.LogsFilter) (logs []json.RawMessage, ok bool) {
 	cs := chainStoreOf(n)
 	if cs == nil || cs.logsFill <= 0 || t == nil || f == nil || f.BlockHash != "" {
 		return nil, false
 	}
 	from, to, concrete := f.ConcreteRange()
-	if !concrete || to-from+1 > cs.logsFill {
+	if !concrete || to-from >= cs.logsFill {
 		return nil, false
 	}
 	state := t.state.Load()
@@ -251,12 +252,25 @@ func LogsFill(ctx context.Context, n common.Network, t *ChainTracker, f *logfilt
 	}
 	gate := t.fetch.bloom
 	out := []json.RawMessage{}
-	for num := from; num <= to; num++ {
+	var previous *chainHeader
+	for offset := int64(0); offset <= to-from; offset++ {
+		num := from + offset
 		h := state.pinAt(uint64(num))
-		if h == nil {
+		if h == nil && uint64(num) < state.base {
+			header, matched, ok := belowWindowLogs(ctx, n, cs, t, num, f)
+			if !ok || (previous != nil && previous.hash != header.parentHash) {
+				cs.store.CountLogsFill("gap")
+				return nil, false
+			}
+			previous = header
+			out = append(out, matched...)
+			continue
+		}
+		if h == nil || (previous != nil && previous.hash != h.parentHash) {
 			cs.store.CountLogsFill("unpinned")
 			return nil, false
 		}
+		previous = h
 		// A header that proves no log matches needs no receipts; trust in
 		// the bloom is the logs gate's, so only the proofs that need none.
 		if gate.emptySkips(h) || (!gate.prof().checkOff && h.hashRecomputes() && !f.MayMatch(h.bloom)) {
@@ -274,6 +288,57 @@ func LogsFill(ctx context.Context, n common.Network, t *ChainTracker, f *logfilt
 	}
 	cs.store.CountLogsFill("served")
 	return out, true
+}
+
+// belowWindowLogs resolves an unpinned height. A nonfinal height is
+// resolved by number on every request. Its receipts are reusable by hash.
+func belowWindowLogs(ctx context.Context, n common.Network, cs *chainStore, t *ChainTracker, num int64, f *logfilter.LogsFilter) (*chainHeader, []json.RawMessage, bool) {
+	raw, receipts, historical := HistoricalBlock(ctx, n, num)
+	var h *chainHeader
+	var err error
+	if historical {
+		h, err = parseChainHeader(raw)
+	} else {
+		h, err = t.fetchHeader(ctx, classFill, "eth_getBlockByNumber", "0x"+strconv.FormatInt(num, 16))
+	}
+	if err != nil || h == nil {
+		return nil, nil, false
+	}
+	if receipts == nil {
+		spec := t.receiptsSpec(classFill, h.hash, h, false)
+		// Decline immediately on scheduler backoff, but consume the checked
+		// result rather than the early answer given to integrity callers.
+		spec.client = true
+		w := t.fetch.submit(t, spec)
+		w.client = false
+		res := w.wait(ctx)
+		r, _ := res.val.(*heldReceipts)
+		if res.err != nil || r == nil || r.fromLogs {
+			return nil, nil, false
+		}
+		bh, err := blockstore.ParseHeader(h.raw)
+		if err != nil || !bh.TxListed || blockstore.ValidateReceipts(bh, r.raw, !t.fetch.bloom.prof().checkOff) != nil {
+			return nil, nil, false
+		}
+		receipts = r.raw
+		if cs.store.Historical() && (historical || t.finalityLabel(num) == "finalized") {
+			if err := cs.store.PutFinalized(ctx, num, h.hashHex); err != nil {
+				return nil, nil, false
+			}
+			ttl := cs.store.Options().HistoricalTTL
+			if err := cs.store.Put(ctx, blockstore.KindHeader, h.hashHex, h.raw, ttl); err != nil {
+				return nil, nil, false
+			}
+			if err := cs.store.Put(ctx, blockstore.KindReceipts, h.hashHex, receipts, ttl); err != nil {
+				return nil, nil, false
+			}
+		}
+	}
+	r := indexReceipts(h.hash, receipts)
+	if r == nil {
+		return nil, nil, false
+	}
+	return h, r.match(f), true
 }
 
 // storedReceipts is block h's receipts from the shared store, validated
@@ -297,7 +362,7 @@ func logsFillResponse(ctx context.Context, n common.Network, nrq *common.Normali
 	if cs == nil || cs.logsFill <= 0 {
 		return nil
 	}
-	if d := nrq.Directives(); d != nil && (d.UseUpstream != "" || nrq.ShouldSkipCacheRead("")) {
+	if !storeRequestAllowed(nrq, cs.store) {
 		// A client that names upstreams or skips the cache asks them, not us.
 		return nil
 	}
@@ -398,7 +463,7 @@ func HistoricalBlock(ctx context.Context, n common.Network, num int64) (header, 
 		return nil, nil, false
 	}
 	if rr, ok := cs.store.Get(ctx, blockstore.KindReceipts, hash); ok {
-		if blockstore.ValidateReceipts(bh, rr, true) == nil {
+		if bh.TxListed && blockstore.ValidateReceipts(bh, rr, true) == nil {
 			receipts = rr
 		} else {
 			cs.store.CountInvalid(blockstore.KindReceipts)
@@ -410,6 +475,13 @@ func HistoricalBlock(ctx context.Context, n common.Network, num int64) (header, 
 // logsFillFilter is the filter of an eth_getLogs that LogsFill may serve:
 // explicit hex bounds both, no tags, no blockHash.
 func logsFillFilter(filter map[string]any) *logfilter.LogsFilter {
+	for k := range filter {
+		switch k {
+		case "fromBlock", "toBlock", "address", "topics":
+		default:
+			return nil
+		}
+	}
 	for _, k := range [...]string{"fromBlock", "toBlock"} {
 		s, _ := filter[k].(string)
 		if !strings.HasPrefix(s, "0x") && !strings.HasPrefix(s, "0X") {
@@ -423,7 +495,7 @@ func logsFillFilter(filter map[string]any) *logfilter.LogsFilter {
 func logsFillFilterOf(jrq *common.JsonRpcRequest) *logfilter.LogsFilter {
 	jrq.RLock()
 	defer jrq.RUnlock()
-	if len(jrq.Params) < 1 {
+	if len(jrq.Params) != 1 {
 		return nil
 	}
 	filter, ok := jrq.Params[0].(map[string]any)

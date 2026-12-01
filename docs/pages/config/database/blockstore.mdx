@@ -24,8 +24,8 @@ Two optional extras build on it:
 
 - **Logs fill**: an `eth_getLogs` over a small explicit block range, at or below the
   head, is answered by filtering complete per-block receipts locally, with any
-  `address`/`topics` filter. Any block without held or stored receipts sends the
-  request upstream as before.
+  `address`/`topics` filter. Below the tracker window it can fill missing blocks
+  from upstream and reuse the results across different filters.
 - **Historical**: blocks that become finalized are kept longer with a finalized
   height-to-hash index, for indexers catching up below the live window.
 
@@ -148,10 +148,15 @@ disables `bloomMatch`. A header that repeats a transaction hash is rejected.
 (<SourceLink file="architecture/evm/eth_getLogs.go" />), after the hard range/address/topic
 limits and before any split. It serves only when every condition holds: both bounds are
 explicit hex numbers; no `blockHash`; the range is at most `logsFill.maxRange`; the
-range's top is at or below the network-wide tracker's view head; every block is pinned;
-and each pinned block either proves no match (empty block, or its recomputed-hash
+range's top is at or below the network-wide tracker's view head. Each pinned
+block either proves no match (empty block, or its recomputed-hash
 header's bloom excludes the filter) or has receipts held by the tracker or valid in the
-store. Logs are matched with `logfilter.LogsFilter.Matches` (geth `filterLogs`) and
+store. Below the pins, the fill reads the finalized height index or resolves a
+header by number and fetches complete receipts by hash. Adjacent blocks must
+link by parent hash. A cold range can cost two upstream calls per block, unlike
+a single unfiltered range request. In exchange, receipts can be checked against
+the block's transaction list and bloom and reused by other readers.
+Logs are matched with `logfilter.LogsFilter.Matches` (geth `filterLogs`) and
 returned verbatim, in order, marked as from cache. Anything else continues down the
 normal path unchanged, cache read and bloom gate included.
 
@@ -161,7 +166,16 @@ up to the network's finalized head: it indexes height to hash (never replacing a
 existing entry), and rewrites the header and any stored or held receipts with
 `historical.ttl`. It fetches nothing: receipts no replica fetched are not kept.
 `HistoricalBlock` reads a height back, checking the header against the index and the
-receipts against the header.
+receipts against the header. Catch-up fills keep newly resolved finalized
+headers and receipts for `historical.ttl`. Unfinalized heights below the window
+are resolved by number on every fill, even when receipts remain cached by hash.
+
+The historical store also adopts complete, finalized block bodies from fresh
+upstream `eth_getBlockByNumber` and `eth_getBlockByHash` responses. A by-hash
+response alone cannot establish canonicality. Reads by either reference require
+a matching height index and a stored body, and fall back if a live pin disagrees.
+The same body serves both transaction modes: `true` returns full objects, and
+`false` returns their hashes. A header without a body never substitutes for one.
 
 ### Config schema
 
@@ -205,8 +219,8 @@ Structs at <SourceLink file="common/config_blockstore.go" />, defaults at
 
 | kind | op | outcome |
 |---|---|---|
-| `header`, `receipts` | `get` | `hit`, `miss`, `error`, `too_large`, `invalid` |
-| `header`, `receipts` | `put` | `ok`, `error`, `too_large` |
+| `header`, `receipts`, `historical_block` | `get` | `hit`, `miss`, `error`, `too_large`, `invalid` |
+| `header`, `receipts`, `historical_block` | `put` | `ok`, `error`, `too_large` |
 | `header`, `receipts` | `lease` | `acquired`, `waited`, `error`, `peer_hit`, `peer_timeout` |
 | `index` | `get` / `put` | `hit`, `miss`, `error` / `ok`, `conflict`, `error` |
 | `index` | `promote` | `ok`, `conflict` |

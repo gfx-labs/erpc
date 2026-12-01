@@ -30,6 +30,8 @@ const (
 	KindHeader Kind = "header"
 	// KindReceipts is eth_getBlockReceipts(hash): every receipt of the block.
 	KindReceipts Kind = "receipts"
+	// KindHistoricalBody contains a complete block with transaction objects.
+	KindHistoricalBody Kind = "historical_block"
 )
 
 // ErrTooLarge is returned by Put for a payload above MaxPayloadBytes.
@@ -94,6 +96,9 @@ func New(conn data.Connector, opt Options) *Store {
 
 // Options returns the store's options.
 func (s *Store) Options() Options { return s.opt }
+
+// ConnectorID identifies this store for per-connector cache bypass directives.
+func (s *Store) ConnectorID() string { return s.conn.Id() }
 
 // Historical reports whether finalized payloads are kept.
 func (s *Store) Historical() bool { return s != nil && s.opt.HistoricalTTL > 0 }
@@ -233,20 +238,26 @@ func (s *Store) AwaitPeer(ctx context.Context, kind Kind, hash string) ([]byte, 
 
 // FinalizedHash is the hash indexed at finalized height n.
 func (s *Store) FinalizedHash(ctx context.Context, n int64) (string, bool) {
+	hash, _ := s.finalizedHash(ctx, n)
+	return hash, hash != ""
+}
+
+// Only a known miss allows a writer to create a finalized index entry.
+func (s *Store) finalizedHash(ctx context.Context, n int64) (string, error) {
 	if !s.Historical() || n < 0 {
-		return "", false
+		return "", nil
 	}
 	v, err := s.conn.Get(ctx, data.ConnectorMainIndex, s.partition, indexKey(n), nil)
 	if err != nil || len(v) == 0 {
 		if err == nil || common.HasErrorCode(err, common.ErrCodeRecordNotFound) {
 			s.count("index", "get", "miss")
-		} else {
-			s.count("index", "get", "error")
+			return "", nil
 		}
-		return "", false
+		s.count("index", "get", "error")
+		return "", err
 	}
 	s.count("index", "get", "hit")
-	return NormHash(string(v)), true
+	return NormHash(string(v)), nil
 }
 
 // PutFinalized indexes hash at finalized height n. An entry that already
@@ -257,7 +268,30 @@ func (s *Store) PutFinalized(ctx context.Context, n int64, hash string) error {
 		return nil
 	}
 	hash = NormHash(hash)
-	if cur, ok := s.FinalizedHash(ctx, n); ok {
+	// Serialize the read/compare/write across replicas. Stripe the locks so
+	// connectors retaining lock objects do not allocate one per block ever seen.
+	wctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	lock, err := s.conn.Lock(wctx, s.partition+"/finalized/"+strconv.FormatInt(n%64, 10), 10*time.Second)
+	if err != nil || lock == nil || lock.IsNil() {
+		s.count("index", "put", "error")
+		if err != nil {
+			return err
+		}
+		return errors.New("blockstore: finalized index lock unavailable")
+	}
+	defer func() {
+		uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+		if err := lock.Unlock(uctx); err != nil {
+			s.count("index", "unlock", "error")
+		}
+	}()
+	cur, err := s.finalizedHash(wctx, n)
+	if err != nil {
+		return err
+	}
+	if cur != "" {
 		if cur != hash {
 			s.count("index", "put", "conflict")
 			return ErrIndexConflict
@@ -265,7 +299,7 @@ func (s *Store) PutFinalized(ctx context.Context, n int64, hash string) error {
 		return nil
 	}
 	ttl := s.opt.HistoricalTTL
-	if err := s.conn.Set(ctx, s.partition, indexKey(n), []byte(hash), &ttl); err != nil {
+	if err := s.conn.Set(wctx, s.partition, indexKey(n), []byte(hash), &ttl); err != nil {
 		s.count("index", "put", "error")
 		return err
 	}

@@ -54,6 +54,9 @@ func HandleNetworkPreForward(ctx context.Context, network common.Network, upstre
 
 	m := strings.ToLower(method)
 	switch m {
+	case "eth_getblockbynumber", "eth_getblockbyhash":
+		resp := readHistoricalBody(ctx, network, nq, m)
+		return resp != nil, resp, nil
 	case "eth_getlogs":
 		return networkPreForward_eth_getLogs(ctx, network, upstreams, nq)
 	case "eth_blocknumber", "erigon_blocknumber":
@@ -79,7 +82,13 @@ func HandleNetworkPostForward(ctx context.Context, network common.Network, nq *c
 	case "eth_blocknumber", "erigon_blocknumber":
 		return networkPostForward_eth_blockNumber(ctx, network, nq, nr, re)
 	case "eth_getblockbynumber":
-		return networkPostForward_eth_getBlockByNumber(ctx, network, nq, nr, re)
+		nr, re = networkPostForward_eth_getBlockByNumber(ctx, network, nq, nr, re)
+		fallthrough
+	case "eth_getblockbyhash":
+		if re == nil && nr != nil && !nr.FromCache() && nr.Upstream() != nil {
+			adoptHistoricalBody(ctx, network, nq, nr, strings.ToLower(method))
+		}
+		return nr, re
 	case "eth_getlogs":
 		return networkPostForward_eth_getLogs(ctx, network, nq, nr, re)
 	case "eth_sendrawtransaction":
