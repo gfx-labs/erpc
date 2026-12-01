@@ -1,7 +1,9 @@
 package erpc
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"sync"
@@ -38,6 +40,9 @@ type leaderFetch struct {
 	instanceId string
 	leaseTtl   time.Duration
 	minStale   time.Duration
+	// Only the run loop accesses deferUntil. A better-ranked contender
+	// gets a bounded window to acquire this network's lease.
+	deferUntil time.Time
 
 	mu    sync.Mutex
 	lease data.Lease
@@ -53,7 +58,7 @@ type leaderFetch struct {
 
 // leaderMsg is one message on the network's leader channel.
 type leaderMsg struct {
-	Kind     string          `json:"k"`           // "head" or "demand"
+	Kind     string          `json:"k"`           // "head", "demand", or "contender"
 	Epoch    int64           `json:"e,omitempty"` // the leader's fencing epoch (head)
 	Upstream string          `json:"u,omitempty"` // whose head (head)
 	Header   json.RawMessage `json:"h,omitempty"` // the header as fetched (head)
@@ -163,6 +168,15 @@ func (l *leaderFetch) pass(ctx context.Context) {
 	l.mu.Lock()
 	lease := l.lease
 	l.mu.Unlock()
+	if time.Now().Before(l.deferUntil) {
+		if lease != nil {
+			l.setLease(nil, "yielded")
+			// Even if release fails, the lease expires without renewal.
+			_ = lease.Release(cctx)
+		}
+		l.sendDemand(ctx)
+		return
+	}
 	if lease != nil {
 		ok, err := lease.Renew(cctx, l.leaseTtl)
 		if ok {
@@ -178,9 +192,13 @@ func (l *leaderFetch) pass(ctx context.Context) {
 	}
 	// A follower fed by a fresh leader still tries: SET NX fails at once
 	// while the lease is held, and takes it the moment it expires.
-	if lease, err := data.AcquireLease(cctx, l.conn, l.leaseKey, l.leaseTtl); err == nil && lease != nil {
-		l.setLease(lease, "acquired")
-		return
+	if lease, err := data.AcquireLease(cctx, l.conn, l.leaseKey, l.leaseTtl); err == nil {
+		if lease != nil {
+			l.setLease(lease, "acquired")
+			return
+		}
+		payload, _ := json.Marshal(leaderMsg{Kind: "contender", From: l.instanceId})
+		_ = l.bus.PublishBlob(cctx, l.channel, payload)
 	}
 	l.sendDemand(ctx)
 }
@@ -272,6 +290,17 @@ func (l *leaderFetch) receive(raw []byte) {
 		return
 	}
 	switch m.Kind {
+	case "contender":
+		// Rendezvous hashing gives each network a different preferred
+		// replica without requiring a membership registry. Preference
+		// only defers acquisition: the connector still fences all heads.
+		if m.From != "" && m.From != l.instanceId {
+			rank := func(id string) [32]byte { return sha256.Sum256([]byte(l.leaseKey + "\x00" + id)) }
+			mine, peer := rank(l.instanceId), rank(m.From)
+			if bytes.Compare(peer[:], mine[:]) > 0 {
+				l.deferUntil = time.Now().Add(l.leaseTtl)
+			}
+		}
 	case "demand":
 		if l.leading.Load() {
 			evm.MarkReadAll(l.n)

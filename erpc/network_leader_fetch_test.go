@@ -18,6 +18,24 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestLeaderFetch_ContendersSpreadNetworkLeases(t *testing.T) {
+	wins := map[string]int{}
+	for i := range 32 {
+		key := fmt.Sprintf("network-%d/lease", i)
+		a := &leaderFetch{leaseKey: key, instanceId: "replica-a", leaseTtl: time.Minute}
+		b := &leaderFetch{leaseKey: key, instanceId: "replica-b", leaseTtl: time.Minute}
+		a.receive([]byte(`{"k":"contender","f":"replica-b"}`))
+		b.receive([]byte(`{"k":"contender","f":"replica-a"}`))
+		require.NotEqual(t, a.deferUntil.IsZero(), b.deferUntil.IsZero(), "exactly one replica yields")
+		if a.deferUntil.IsZero() {
+			wins[a.instanceId]++
+		} else {
+			wins[b.instanceId]++
+		}
+	}
+	require.Len(t, wins, 2)
+}
+
 // leaderNode is one eRPC instance of a leader fetch cluster: its own
 // server and network, the cluster's shared state.
 type leaderNode struct {

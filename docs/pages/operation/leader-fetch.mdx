@@ -122,6 +122,8 @@ not writable by others.
 
 ### Edge cases & gotchas
 
+When replicas compete for multiple network leases, each network independently ranks its contenders. A holder yields to a better-ranked replica for up to one lease TTL. This spreads head fetching without promising equal shares. The new holder must acquire a fenced lease before publishing.
+
 1. **Leader death**: a crashed leader stops renewing; its lease expires after `leaseTtl` and
    the next pass of another replica takes it (tested: `TestLeaderFetch_LeaderDeathHandsOver`,
    600ms handover at `leaseTtl: 600ms`). A graceful shutdown releases the lease at once.
