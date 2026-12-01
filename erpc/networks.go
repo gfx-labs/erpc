@@ -3975,7 +3975,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		// Skip Set so defaultAllow cannot admit those into the selector-shared
 		// store. Cache.Set still applies strategy × mark for stamped responses.
 		skipUnmarkedSelectorSet := selectorOn && resp.Cacheable() == nil
-		if n.cacheDal != nil && allowSharedResponse && !uncached && !skipUnmarkedSelectorSet && !(tagReads && servesAnotherBlock(ctx, req, resp)) {
+		if n.cacheDal != nil && allowSharedResponse && !uncached && !skipUnmarkedSelectorSet && (!tagReads || !servesAnotherBlock(ctx, req, resp)) {
 			n.storeInCache(ctx, forwardSpan.SpanContext(), &lg, method, req, resp)
 		} else if skipUnmarkedSelectorSet {
 			lg.Debug().Msg("skipping cache write: unmarked response on selector-enabled network")

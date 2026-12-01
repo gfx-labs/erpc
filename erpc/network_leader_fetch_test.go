@@ -88,7 +88,10 @@ func (n *leaderNode) read(t *testing.T) {
 	resp, err := http.Post(fmt.Sprintf("http://%s/test_ws/evm/123", n.addr), "application/json",
 		bytes.NewReader([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}`)))
 	if err == nil {
-		resp.Body.Close()
+		assertClose := resp.Body.Close()
+		if assertClose != nil {
+			t.Errorf("close head read: %v", assertClose)
+		}
 	}
 }
 
