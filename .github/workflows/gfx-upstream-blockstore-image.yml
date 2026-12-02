@@ -1,0 +1,60 @@
+# gfx-labs fork only: publishes a test image of feat/upstream-blockstore to GHCR.
+# This file lives on ci/upstream-blockstore-image, which is feat/upstream-blockstore
+# plus this one commit, so the feature branch itself never carries fork CI.
+#
+# Image tags use their own prefix so they never move the :blockstore-historical
+# tags that the main-branch workflow publishes:
+#   :upstream-blockstore-<feature sha12>, :upstream-blockstore
+name: gfx upstream-blockstore image
+
+on:
+  push:
+    branches: [ci/upstream-blockstore-image]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: gfx-upstream-blockstore-image
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/gfx-labs/erpc
+  TAG_PREFIX: upstream-blockstore
+
+jobs:
+  publish:
+    if: github.repository == 'gfx-labs/erpc'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 2
+      - name: Resolve feature commit
+        id: meta
+        run: |
+          set -euo pipefail
+          # The image is built from this branch's head, whose only change over
+          # the feature commit is this workflow file, so tag it by the feature commit.
+          sha="$(git rev-parse HEAD^)"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "tags=$IMAGE:$TAG_PREFIX-${sha::12},$IMAGE:$TAG_PREFIX" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and publish image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            VERSION=${{ env.TAG_PREFIX }}
+            COMMIT_SHA=${{ steps.meta.outputs.sha }}
