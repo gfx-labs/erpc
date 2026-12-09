@@ -102,6 +102,7 @@ func (n *Network) seedBlockResponse(u common.Upstream, method, ref string, full 
 		return
 	}
 	req := common.NewNormalizedRequest([]byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":%q,"params":[%q,%t]}`, method, ref, full)))
+	req.SetAgentName(common.AgentNameChainTracker)
 	req.SetNetwork(n)
 	req.SetDirectives(&common.RequestDirectives{UpstreamPolicies: common.UpstreamPoliciesTracker})
 	resp := common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrr)
@@ -198,7 +199,7 @@ func (n *Network) sweep(ctx context.Context, req *common.NormalizedRequest, meth
 	}
 	s := req.ExecState().Snapshot()
 	return nil, common.NewErrUpstreamsExhausted(req, &req.ErrorsByUpstream, n.projectId, n.networkId, method,
-		time.Since(startTime), s.Attempts, s.Retries, s.Hedges, len(ups))
+		time.Since(startTime), s.UpstreamAttempts, s.UpstreamRetries+s.NetworkRetries, s.UpstreamHedges+s.NetworkHedges, len(ups))
 }
 
 // otherVendorsFirst moves the upstreams of vendor behind every other, in

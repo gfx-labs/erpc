@@ -153,6 +153,9 @@ func HandleUpstreamPostForward(ctx context.Context, n common.Network, u common.U
 			return checked, err
 		}
 	}
+	if methodLower == "eth_getlogs" && re != nil {
+		noteUpstreamGetLogsRangeLimit(ctx, n, u, rq, re)
+	}
 
 	// For all other methods, skip validation if there's already an error
 	if re != nil {

@@ -19,8 +19,8 @@ type fullPollIntake struct {
 func (i *fullPollIntake) FullBlockSeed() (common.Network, FullBlockSeed) {
 	return &testNetwork{}, func(_ common.Upstream, _ SourceHeader, raw []byte) { i.seeded = raw }
 }
-func (i *fullPollIntake) Polled(id string, sh SourceHeader, malformed error, kind HeaderKind, sent time.Time) bool {
-	return i.covPollerIntake.Polled(id, sh, malformed, kind, sent) && i.accept
+func (i *fullPollIntake) Observe(o Observation) bool {
+	return i.covPollerIntake.Observe(o) && i.accept
 }
 func TestFullBlockPoll(t *testing.T) {
 	hash := fmt.Sprintf("0x%064x", 123)

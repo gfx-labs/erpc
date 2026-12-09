@@ -23,6 +23,7 @@ import (
 	"github.com/erpc/erpc/architecture/svm"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/data"
+	"github.com/erpc/erpc/failsafe"
 	"github.com/erpc/erpc/health"
 	"github.com/erpc/erpc/indexer"
 	"github.com/erpc/erpc/indexer/mempool"
@@ -143,6 +144,16 @@ type Network struct {
 	// shim on this network (queryTraceSource* values), so a network whose
 	// upstreams lack trace_block asks debug_traceBlockByNumber directly.
 	queryTraceSource atomic.Int32
+
+	// blockHashes caches immutable (blockHash -> blockNumber) mappings seen
+	// on responses/cache hits plus short-lived per-upstream missing-hash
+	// memory for bounded upstreams; pendingTagOff backs off upstreams that
+	// repeatedly return missing-data on "pending" requests; getLogsMaxRange
+	// remembers per-upstream eth_getLogs block-range limits learned from
+	// deterministic range-limit rejections.
+	blockHashes     blockHashIndex
+	pendingTagOff   pendingTagBackoff
+	getLogsMaxRange getLogsRangeMemory
 
 	// chainTracker is the network-wide tracker; intake feeds it from the
 	// sources, which the reconciler sets; taps read it and are the demand.
@@ -312,9 +323,8 @@ func (n *Network) publishFinalized(computed int64) {
 // seen to change — the advance-age watchdog's clock — and holds the regression
 // guard's last corroborated pick (see guardServedTipRegression).
 //
-// The first observed value does NOT count as a change (there is nothing to
-// compare against): the anchor stays unset until the process witnesses the
-// value actually move.
+// The first observed value starts the clock too: a process started on a
+// halted chain sees one value only, and its age must grow from that sight.
 //
 // IN-PROCESS ONLY, by design: nothing here is persisted or shared between
 // pods. A persisted anchor plus a strict clamp is exactly what produces the
@@ -375,8 +385,8 @@ func servedTipClock() time.Time {
 }
 
 // observe records v as the latest served value, stamping the anchor when the
-// value changed since the last observation. moved: this caller saw v replace
-// another value, the first one included.
+// value differs from the last observation, the first one included. moved:
+// this caller saw v replace another value, the first one included.
 //
 // LOAD FIRST: the served tip is read several times per request and is the same
 // value on almost every one of them, so the steady state must be a shared READ
@@ -387,15 +397,16 @@ func (a *servedTipAnchor) observe(v int64) (moved bool) {
 	if a.seenValue.Load() == v {
 		return false
 	}
-	old := a.seenValue.Swap(v)
-	if old != v && old != 0 {
-		a.changedAtMs.Store(time.Now().UnixMilli())
+	if a.seenValue.Swap(v) == v {
+		return false
 	}
-	return old != v
+	a.changedAtMs.Store(time.Now().UnixMilli())
+	return true
 }
 
-// age returns time since the last observed value change, or -1 when no change
-// has been observed yet (the advance-age gauge is skipped on -1).
+// age returns time since this process first saw a value or last saw it
+// change, or -1 before its first value (the advance-age gauge is skipped on
+// -1).
 func (a *servedTipAnchor) age() time.Duration {
 	if ms := a.changedAtMs.Load(); ms > 0 {
 		return time.Since(time.UnixMilli(ms))
@@ -904,9 +915,7 @@ func (n *Network) eligibleSet(ctx context.Context) (policy []common.Upstream, al
 // ctx (set at the top of Forward), or "" when there is no request/selector.
 func requestSelector(ctx context.Context) string {
 	if req, ok := ctx.Value(common.RequestContextKey).(*common.NormalizedRequest); ok && req != nil {
-		if d := req.Directives(); d != nil {
-			return d.UseUpstream
-		}
+		return selectorOf(req)
 	}
 	return ""
 }
@@ -1683,8 +1692,11 @@ func (n *Network) logsGate(ctx context.Context, req *common.NormalizedRequest, u
 	case verdict == evm.LogsNone:
 		n.countLogsGate("no")
 		return 0, false
-	case !slices.ContainsFunc(req.Upstreams(), func(r common.Upstream) bool { return r.Id() != u.Id() && req.MatchesUseUpstream(r) }):
+	case !slices.ContainsFunc(req.SelectableUpstreams(), func(r common.Upstream) bool { return r.Id() != u.Id() }):
 		// No peer may agree: the wait would end in its own re-ask.
+		// Check the full routed pool rather than the hedge's tag-filtered
+		// subset so a filtered hedge distinguishes "no routed peer exists"
+		// from "every peer was excluded by skipTags on this leg".
 		n.countLogsGate("maybe_alone")
 		return 0, false
 	}
@@ -1719,7 +1731,9 @@ func (n *Network) logsProbe(ctx context.Context, req *common.NormalizedRequest, 
 		r   *common.NormalizedResponse
 		err error
 	}
-	ups := req.Upstreams()
+	allUps := req.SelectableUpstreams()
+	ups := filterHedgeSkipTags(ctx, allUps)
+	peersExcluded := len(ups) < len(allUps)
 	answers := make(chan answer, len(ups))
 	asked := map[string]bool{u.Id(): true}
 	out := 0
@@ -1778,6 +1792,13 @@ func (n *Network) logsProbe(ctx context.Context, req *common.NormalizedRequest, 
 			}
 			if err == nil && r.IsObjectNull() {
 				r, err = nil, common.NewErrUpstreamBlockUnavailable(u.Id(), block, upstreamLatestBlock(u), 0)
+			}
+			if peersExcluded && err == nil && r != nil && isEmptyNetworkResult("eth_getLogs", r) {
+				// This speculative hedge leg excluded tagged peer(s) and re-asking
+				// the allowed upstream u still yielded empty []; drop it from
+				// LastValidResponse and return non-winning so the primary is not cancelled.
+				req.ClearLastValidResponseIf(r)
+				return done("maybe_filtered_skip", nil, common.NewErrNoUpstreamsLeftToSelect(req, "filtered hedge leg could not corroborate empty eth_getLogs"))
 			}
 			return done("maybe_reasked", r, err)
 		}
@@ -2496,15 +2517,19 @@ type laneGauges struct {
 }
 
 type servedTipGauges struct {
-	block, lag, advanceAge prometheus.Gauge
+	block, lag prometheus.Gauge
+	// advanceAge is bound at its lane's first value: a series bound before
+	// would export 0, a tip that just moved. Set under the lane's mu.
+	advanceAge prometheus.Gauge
+	labels     [4]string
 }
 
 func (n *Network) bindLaneGauges(lane string) *laneGauges {
 	axis := func(axis string) servedTipGauges {
 		return servedTipGauges{
-			block:      telemetry.MetricNetworkServedTipBlockNumber.WithLabelValues(n.projectId, n.Label(), lane, axis),
-			lag:        telemetry.MetricNetworkServedTipLagBlocks.WithLabelValues(n.projectId, n.Label(), lane, axis),
-			advanceAge: telemetry.MetricNetworkServedTipAdvanceAgeSeconds.WithLabelValues(n.projectId, n.Label(), lane, axis),
+			block:  telemetry.MetricNetworkServedTipBlockNumber.WithLabelValues(n.projectId, n.Label(), lane, axis),
+			lag:    telemetry.MetricNetworkServedTipLagBlocks.WithLabelValues(n.projectId, n.Label(), lane, axis),
+			labels: [4]string{n.projectId, n.Label(), lane, axis},
 		}
 	}
 	return &laneGauges{latest: axis("latest"), finalized: axis("finalized")}
@@ -2522,9 +2547,12 @@ func (g *servedTipGauges) observe(tip, freshest int64, advanceAge time.Duration)
 		// counter (…_regression_total).
 		g.lag.Set(float64(max(freshest-tip, 0)))
 	}
-	// Universal stuck-tip signal: seconds since this process last saw the
-	// served value change. Skipped until a first change is observed.
+	// Universal stuck-tip signal: seconds since this process first saw the
+	// served value or last saw it change. No series before a first value.
 	if advanceAge >= 0 {
+		if g.advanceAge == nil {
+			g.advanceAge = telemetry.MetricNetworkServedTipAdvanceAgeSeconds.WithLabelValues(g.labels[:]...)
+		}
 		g.advanceAge.Set(advanceAge.Seconds())
 	}
 }
@@ -2894,6 +2922,14 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 	// for its own readers.
 	ctx = context.WithValue(ctx, common.RequestContextKey, req)
 
+	// Reset any enclosing hedge attempt index so nested forwards spawned by a
+	// hedge leg (e.g. eth_getLogs splits, trace_filter splits, or verification
+	// sub-requests) start as primary executions rather than inheriting the
+	// parent leg's hedge state.
+	if failsafe.HedgeAttemptIndex(ctx) != 0 {
+		ctx = failsafe.WithHedgeAttemptIndex(ctx, 0)
+	}
+
 	if common.IsTracingDetailed() {
 		forwardSpan.SetAttributes(
 			attribute.String("request.id", fmt.Sprintf("%v", req.ID())),
@@ -3017,6 +3053,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			}
 			if n.cfg.Architecture == common.ArchitectureEvm {
 				n.byHashAboveLatest(ctx, req, resp)
+				n.noteBlockHash(ctx, req, resp)
 			}
 			if mlx != nil {
 				mlx.Close(ctx, resp, err)
@@ -3123,6 +3160,11 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		}
 	}
 
+	// Drop upstreams backed off for "pending" on this method when at least
+	// one alternative remains, so both failover and consensus avoid wasting
+	// attempts on stateless readers without a transaction pool.
+	upsList = n.filterPendingSupported(ctx, req, method, upsList)
+
 	// Set upstreams on the request. Candidates are the post-selection list;
 	// the registry snapshot is kept separately so the consensus-policy
 	// selector can still see punishment/operator cordons that removeCordoned
@@ -3160,7 +3202,9 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		// latest sent as the tag waits for none: any upstream answers its
 		// own head, the fastest first (spec §6.4 client read).
 		if v := evm.HeadRefusalOf(ctx, req); v != nil && v.Held && !tagReads {
-			req.SetUpstreams(n.awaitHolder(ctx, req, req.Upstreams(), v.Block, false))
+			if ups := req.SelectableUpstreams(); len(ups) > 0 {
+				req.SetUpstreams(n.awaitHolder(ctx, req, ups, v.Block, false))
+			}
 		}
 		if err := ctx.Err(); err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
@@ -3300,15 +3344,19 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 	// Build the per-execution upstream-loop closure. This is what the new
 	// network executor invokes (potentially multiple times for retry/hedge,
 	// and per-slot for consensus).
+	// realMissingUpstreams records upstreams that returned a real
+	// ErrEndpointMissingData error (as opposed to a valid zero/emptyish
+	// response synthesized into ErrorsByUpstream by MarkUpstreamCompleted).
+	var realMissingUpstreams sync.Map
 	sweepFn := func(execSpanCtx context.Context, effectiveReq *common.NormalizedRequest, oneUpstreamOnly bool) (*common.NormalizedResponse, error) {
 		snap := effectiveReq.ExecState().Snapshot()
 		_, execSpan := common.StartSpan(execSpanCtx, "Network.forwardAttempt",
 			trace.WithAttributes(
 				attribute.String("network.id", n.networkId),
 				attribute.String("request.method", method),
-				attribute.Int("execution.attempt", snap.Attempts),
-				attribute.Int("execution.retry", snap.Retries),
-				attribute.Int("execution.hedge", snap.Hedges),
+				attribute.Int("execution.attempt", snap.NetworkAttempts),
+				attribute.Int("execution.retry", snap.NetworkRetries),
+				attribute.Int("execution.hedge", snap.NetworkHedges),
 			),
 		)
 		defer execSpan.End()
@@ -3351,8 +3399,22 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		// by number (spec §6.4 client read).
 		tag := tagReads
 		// The fallback escape below swaps in its own picker, leaving the
-		// request's routed list untouched for later retries.
+		// request's routed list untouched for later retries. When a speculative
+		// hedge leg carries skipTags (e.g. "tier:expensive"), exclude matching
+		// upstreams without advancing the shared UpstreamIdx cursor so primary
+		// and failover legs keep full access to them.
+		hedgeSkipTags := common.HedgeSkipTagsOf(execSpanCtx)
 		nextUpstream := effectiveReq.NextUpstream
+		if len(hedgeSkipTags) > 0 {
+			nextUpstream = func() (common.Upstream, error) {
+				return effectiveReq.NextUpstreamWhere(func(u common.Upstream) bool {
+					if _, seen := attempted[u.Id()]; seen {
+						return false
+					}
+					return !common.UpstreamMatchesAnyTag(u, hedgeSkipTags)
+				})
+			}
+		}
 		// gas orders this leg's picks of an eth_call that names its gas.
 		gas := callGasFit(execSpanCtx, effectiveReq)
 		// An empty result is a miss (rather than a legitimate answer, like a
@@ -3441,8 +3503,8 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 					continue
 				}
 
-				hedges := snap.Hedges
-				attempts := snap.Attempts
+				hedges := failsafe.HedgeAttemptIndex(execSpanCtx)
+				attempts := snap.NetworkAttempts
 				if hedges > 0 {
 					finality := effectiveReq.Finality(loopCtx)
 					telemetry.CounterHandle(telemetry.MetricNetworkHedgedRequestTotal,
@@ -3460,7 +3522,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 				} else if bound = n.aboveLatestBound(effectiveReq, u); bound > 0 {
 					fwdCtx, cancelBound = context.WithTimeoutCause(loopCtx, bound, errAboveLatestBound)
 				}
-				r, err := tryForward(u, effectiveReq, fwdCtx, &ulg, hedges, attempts, snap.Retries)
+				r, err := tryForward(u, effectiveReq, fwdCtx, &ulg, hedges, attempts, snap.NetworkRetries)
 				cut := err != nil && loopCtx.Err() == nil && errors.Is(context.Cause(fwdCtx), errAboveLatestBound)
 				if cut {
 					// A vendor that holds a read until the block exists
@@ -3474,6 +3536,15 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 					err = e
 				}
 				effectiveReq.MarkUpstreamCompleted(loopCtx, u, r, err)
+				if n.cfg.Architecture == common.ArchitectureEvm {
+					if err == nil && r != nil && !r.IsObjectNull(loopCtx) && evm.RequestBlockTag(loopCtx, effectiveReq) == "pending" {
+						// Any valid pending response (including "0x0" nonce/balance) proves
+						// pending support and resets any prior miss streak.
+						n.pendingTagOff.noteSuccess(u.Id(), method)
+					} else if err != nil && common.HasErrorCode(err, common.ErrCodeEndpointMissingData) && !common.IsHistorySweepContinuation(err) {
+						realMissingUpstreams.Store(u.Id(), struct{}{})
+					}
+				}
 				readServed := false
 				readMissed := false
 				if read != nil {
@@ -3558,7 +3629,27 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 				finalEmpty := false
 				if refusal.AboveFirm() && missing {
 					var verdict common.MissVerdict
-					if cut {
+					if len(hedgeSkipTags) > 0 {
+						// Tag-filtered hedge legs only inspect a subset of upstreams, so
+						// track misses locally without mutating the shared HeadRefusal's
+						// answered/missed flags (which would otherwise cause runHedge to
+						// treat the hedge's error as a spentAnswer and cancel the primary).
+						// Also drop any raw null/empty response this filtered hedge leg
+						// recorded in LastValidResponse (including one recorded by
+						// Upstream.Forward before tryForward turned it into missing-data)
+						// so a rejected filtered null can never replace an unfiltered leg's
+						// error as the final client response.
+						if r != nil {
+							effectiveReq.ClearLastValidResponseIf(r)
+						} else if prev := effectiveReq.LastValidResponse(); prev != nil && prev.Upstream() == u && prev.IsResultEmptyish(loopCtx) {
+							effectiveReq.ClearLastValidResponseIf(prev)
+						}
+						if cut {
+							verdict = leg.MissCutLocal()
+						} else {
+							verdict = leg.MissLocal()
+						}
+					} else if cut {
 						verdict = refusal.MissCut(leg)
 					} else {
 						verdict = refusal.Miss(leg)
@@ -3585,7 +3676,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						next := n.bandHolders(loopCtx, effectiveReq, attempted, refusal.Block)
 						if next == nil && verdict == common.MissRetry {
 							asked, open := maps.Clone(attempted), false
-							for _, up := range effectiveReq.Upstreams() {
+							for _, up := range filterHedgeSkipTags(loopCtx, effectiveReq.SelectableUpstreams()) {
 								if !effectiveReq.Untried(up) {
 									asked[up.Id()] = struct{}{}
 								} else if _, seen := asked[up.Id()]; !seen {
@@ -3599,10 +3690,13 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						verdict = common.MissFinal
 						if next != nil {
 							verdict, nextUpstream = common.MissRetry, next
-						} else {
+						} else if len(hedgeSkipTags) == 0 {
 							// The truthful null, whatever form the miss
 							// took: a node's null, its missing-data error,
-							// or a held read cut at its bound.
+							// or a held read cut at its bound. Only an
+							// unfiltered leg may refuse request-wide so a
+							// tag-filtered hedge cannot close off a skipped
+							// upstream for the primary leg.
 							refusal.Refuse()
 							if nr, ok := evm.NullAnswer(effectiveReq, refusal.Block); ok && !emptyAnswer {
 								nr.SetUpstream(u)
@@ -3619,13 +3713,21 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						}
 					case verdict == common.MissRetry:
 						nextUpstream = n.headFirst(loopCtx, effectiveReq, attempted, refusal.Block)
-					case refusal.Held && evm.AnswersAtOnce(effectiveReq):
-						// A held block's eth_getBlockByNumber missed on its
-						// retry too: the block exists, so the leg sweeps
-						// for a holder, at most W, as a thin miss does
-						// (spec §6.4 held). Served as final, the retry's
-						// null said a block we announced did not exist
-						// (P23-band: 1-5 per pod).
+					case refusal.Held && common.HasErrorCode(err, common.ErrCodeEndpointMissingData):
+						// A held block's read missed on its retry too: the
+						// block exists, so the leg sweeps for a holder, at
+						// most W, as a thin miss does (spec §6.4 held).
+						// Served as final, the retry's null said a block we
+						// announced did not exist (P23-band: 1-5 per pod),
+						// and an eth_call's missing-data error failed a
+						// read at the block latest had just answered (§19
+						// P21-avax: 0-3 failed reads a run). Only a node's
+						// missing-data error, or an eth_getBlockByNumber's
+						// null (made one above), says it lacks the block: an
+						// index lookup's null is the block's answer, and a
+						// range gate's refusal our own. Upstreams short of
+						// an eth_call's gas are excluded by bandNext while
+						// any fitter selectable upstream exists.
 						if next := n.bandNext(loopCtx, effectiveReq, attempted, &sweep, u, refusal.Block); next != nil {
 							verdict, nextUpstream = common.MissRetry, next
 						}
@@ -3647,6 +3749,17 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						loopSpan.End()
 						continue
 					case common.MissFinal:
+						if len(hedgeSkipTags) > 0 {
+							// A tag-filtered hedge leg only inspected a subset of upstreams,
+							// so it must not declare a final empty/null answer that would
+							// cancel the primary leg while a skipped upstream may hold the block.
+							if err == nil {
+								err = common.NewErrNoUpstreamsLeftToSelect(effectiveReq, "filtered hedge leg exhausted non-skipped upstreams")
+							}
+							common.SetTraceSpanError(loopSpan, err)
+							loopSpan.End()
+							return nil, err
+						}
 						if !emptyAnswer {
 							common.SetTraceSpanError(loopSpan, err)
 							loopSpan.End()
@@ -3693,7 +3806,17 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 					if acceptEmpty && emptyish && method == "eth_getLogs" {
 						if toBlock, maybe := n.logsGate(loopCtx, effectiveReq, u); maybe {
 							effectiveReq.ClearLastValidResponseIf(r)
-							if refusal.AboveFirm() {
+							if len(hedgeSkipTags) > 0 && !slices.ContainsFunc(filterHedgeSkipTags(loopCtx, effectiveReq.SelectableUpstreams()), func(v common.Upstream) bool { return v.Id() != u.Id() }) {
+								// A routed peer exists that may hold matching logs, but
+								// skipTags excluded every peer on this speculative hedge
+								// leg. Do not return an uncorroborated [] that would
+								// cancel the primary leg or remain as last-valid fallback.
+								err = common.NewErrNoUpstreamsLeftToSelect(effectiveReq, "filtered hedge leg cannot corroborate empty eth_getLogs")
+								common.SetTraceSpanError(loopSpan, err)
+								loopSpan.End()
+								return nil, err
+							}
+							if refusal.AboveFirm() && len(hedgeSkipTags) == 0 {
 								refusal.Miss(leg)
 							}
 							if r, err = n.logsProbe(loopCtx, effectiveReq, u, toBlock, send); err != nil {
@@ -3720,9 +3843,9 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						st := effectiveReq.ExecState()
 						st.MarkUpstreamAttemptWon(r.UpstreamId())
 						s := st.Snapshot()
-						r.SetAttempts(s.Attempts)
-						r.SetRetries(s.Retries)
-						r.SetHedges(s.Hedges)
+						r.SetAttempts(s.UpstreamAttempts)
+						r.SetRetries(s.UpstreamRetries + s.NetworkRetries)
+						r.SetHedges(s.UpstreamHedges + s.NetworkHedges)
 						loopSpan.SetStatus(codes.Ok, "")
 						if emptyish {
 							loopSpan.SetAttributes(attribute.Bool("emptyish_accepted", true))
@@ -3732,12 +3855,12 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 					}
 				}
 
-				// Deterministic errors: client faults and execution reverts are the
-				// same on every upstream — no point trying others. An execution
-				// exception marked retryable toward the network is only as fresh
-				// as this node's state, so the sweep asks the next upstream even
-				// when no network retry policy is configured.
-				if common.IsClientError(err) ||
+				// Deterministic errors: client faults and execution reverts are the same
+				// on every upstream — no point trying others. Client errors explicitly
+				// marked retryableTowardNetwork=true (proven provider-compatibility
+				// rejections like EIP-1898 object selectors or unsupported block tags)
+				// and retryable execution exceptions ask the next upstream immediately.
+				if (common.IsClientError(err) && !common.IsExplicitlyRetryableTowardNetwork(err)) ||
 					(common.HasErrorCode(err, common.ErrCodeEndpointExecutionException) && !common.IsRetryableExecutionException(err)) {
 					common.SetTraceSpanError(loopSpan, err)
 					loopSpan.End()
@@ -3795,7 +3918,11 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			// Fallback escape: once the routed upstreams are exhausted without
 			// a usable result, sweep the untried fallback tier once per
 			// request. Errors non-retryable toward the network do not
-			// escalate, and consensus keeps its fixed participant set.
+			// escalate, consensus keeps its fixed participant set, and a
+			// tag-filtered speculative hedge leg only escalates when the full
+			// eligible escape pool survives skipTags filtering (so it can never
+			// consume the request-wide MarkEscalatedToFallbacks() CAS while
+			// excluding a tagged fallback the primary leg still needs).
 			if (bestResp == nil || (isEmptyNetworkResult(method, bestResp) && emptyIsMiss(execSpanCtx))) &&
 				lastErr != nil && common.IsRetryableTowardNetwork(lastErr) &&
 				n.cfg.Failover.Enabled() && !failsafeExecutor.HasConsensus() {
@@ -3816,7 +3943,10 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						fallbacks = append(fallbacks, fb)
 					}
 				}
-				if len(fallbacks) > 0 && effectiveReq.MarkEscalatedToFallbacks() {
+				fallbacks = n.filterPendingSupported(execSpanCtx, effectiveReq, method, fallbacks)
+				filteredFallbacks := filterHedgeSkipTags(execSpanCtx, fallbacks)
+				if len(filteredFallbacks) == len(fallbacks) && len(filteredFallbacks) > 0 && effectiveReq.MarkEscalatedToFallbacks() {
+					fallbacks = filteredFallbacks
 					// Keep bestResp: if every fallback fails, the routed
 					// upstreams' empty answer is still the result.
 					lastErr = nil
@@ -3853,10 +3983,20 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			st := effectiveReq.ExecState()
 			st.MarkUpstreamAttemptWon(bestResp.UpstreamId())
 			s := st.Snapshot()
-			bestResp.SetAttempts(s.Attempts)
-			bestResp.SetRetries(s.Retries)
-			bestResp.SetHedges(s.Hedges)
+			bestResp.SetAttempts(s.UpstreamAttempts)
+			bestResp.SetRetries(s.UpstreamRetries + s.NetworkRetries)
+			bestResp.SetHedges(s.UpstreamHedges + s.NetworkHedges)
 			return bestResp, nil
+		}
+
+		// If a speculative hedge leg skipped every remaining upstream via
+		// hedge.skipTags and made zero attempts, return ErrNoUpstreamsLeftToSelect
+		// directly so runHedge treats this leg as a no-op without cancelling
+		// or overwriting the primary leg's outcome.
+		if len(attempted) == 0 && len(hedgeSkipTags) > 0 && lastErr == nil {
+			err := common.NewErrNoUpstreamsLeftToSelect(effectiveReq, "no eligible non-skipped upstreams left for hedge")
+			common.SetTraceSpanError(execSpan, err)
+			return nil, err
 		}
 
 		// For consensus, return the raw upstream error so the consensus
@@ -3874,9 +4014,9 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			n.networkId,
 			method,
 			time.Since(startTime),
-			s.Attempts,
-			s.Retries,
-			s.Hedges,
+			s.UpstreamAttempts,
+			s.UpstreamRetries+s.NetworkRetries,
+			s.UpstreamHedges+s.NetworkHedges,
 			len(upsList),
 		)
 		common.SetTraceSpanError(execSpan, exhaustedErr)
@@ -3967,6 +4107,9 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 	// A by-hash answer above Latest goes out as it came, uncached: its hash
 	// may be provisional (spec §6.4 by-hash answer).
 	uncached := n.cfg.Architecture == common.ArchitectureEvm && n.byHashAboveLatest(ctx, req, resp)
+	if n.cfg.Architecture == common.ArchitectureEvm {
+		n.noteBlockHash(ctx, req, resp)
+	}
 	if resp != nil {
 		// Under a customPolicy selector the store is shared across grades and
 		// with no-consensus routes on the same network (keys omit policy/auth).
@@ -4005,6 +4148,9 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		// If response is not empty, but at least one upstream responded empty we track in a metric.
 		// Derived from ErrorsByUpstream entries with ErrEndpointMissingData code.
 		winner := resp.Upstream()
+		if n.cfg.Architecture == common.ArchitectureEvm && winner != nil && evm.RequestBlockTag(ctx, req) == "pending" {
+			n.pendingTagOff.noteSuccess(winner.Id(), method)
+		}
 		req.ErrorsByUpstream.Range(func(key, value any) bool {
 			// The winner's own earlier empty answer was a retry that later succeeded.
 			if key == winner {
@@ -4013,6 +4159,14 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			upstreamErr, ok := value.(error)
 			if !ok || !common.HasErrorCode(upstreamErr, common.ErrCodeEndpointMissingData) {
 				return true
+			}
+			if u, ok := key.(common.Upstream); ok {
+				if _, isRealErr := realMissingUpstreams.Load(u.Id()); isRealErr {
+					if !targetResolved {
+						targetBlock, targetResolved = n.evmTargetBlock(ctx, req, resp), true
+					}
+					n.recordEvmRoutingFeedback(ctx, req, method, winner, u, upstreamErr, targetBlock)
+				}
 			}
 			// SVM history sweep uses MissingData to continue a sweep after an
 			// incomplete 200 — not evidence this upstream disagreed with the winner.
@@ -4518,19 +4672,26 @@ func (n *Network) checkEvmUpstreamBlockAvailability(ctx context.Context, u commo
 	// (defensive: handles paths that bypass json_rpc.go's normalization, and
 	// methods whose params haven't been pre-cached yet).
 	var bn int64
+	var ref string
 	if _, height, pinned := evm.PinLatestTag(ctx, n, u, req); pinned {
 		bn = height
-	} else if v := req.EvmBlockNumber(); v != nil {
-		if n64, ok := v.(int64); ok {
-			bn = n64
-		}
+	} else {
+		ref, bn = n.extractRequestBlockRefAndNumber(ctx, req)
 	}
 	if bn <= 0 {
-		if _, x, ebn := evm.ExtractBlockReferenceFromRequest(ctx, req); ebn == nil && x > 0 {
-			bn = x
+		pinnedUpstream := req.Directives() != nil && req.Directives().UseUpstream != ""
+		if !pinnedUpstream && len(ref) == 66 && n.blockHashes.isMissing(eu.Id(), method, ref, time.Now()) {
+			if n.logger != nil {
+				n.logger.Debug().
+					Str("network", n.Label()).
+					Str("upstream", eu.Id()).
+					Str("method", method).
+					Str("blockHash", ref).
+					Msg("missing block hash cache: skipping bounded upstream")
+			}
+			latestBlock, finalizedBlock := n.upstreamHeads(eu)
+			return common.NewErrUpstreamBlockUnavailable(eu.Id(), 0, latestBlock, finalizedBlock), false
 		}
-	}
-	if bn <= 0 {
 		// If still unknown, skip gating (fail-open)
 		return nil, false
 	}
@@ -4589,8 +4750,9 @@ func (n *Network) checkEvmUpstreamBlockAvailability(ctx context.Context, u commo
 // It returns nil ("no lane scoping → use the full-pool wildcard slot") when:
 //   - the network isn't EVM, or the method has a dedicated range-availability
 //     hook (eth_getLogs / trace_filter, gated by CheckBlockRangeAvailability),
-//   - the block number can't be resolved (e.g. eth_getBlockByHash carries a
-//     hash, not a number) — same fail-open as checkUpstreamBlockAvailability,
+//   - the block number can't be resolved (e.g. a by-hash request whose hash
+//     has not been seen by the tracker or passive block-hash index yet) — same
+//     fail-open as checkUpstreamBlockAvailability,
 //   - no upstream advertises any bound (a single implicit lane = everything), or
 //   - every upstream is eligible (the lane equals the full pool, so the caller
 //     reuses the wildcard slot instead of spawning an identical duplicate).
@@ -4606,18 +4768,8 @@ func (n *Network) eligibleUpstreamIDsForBoundary(ctx context.Context, method str
 		return nil
 	}
 	// Resolve the request's block number (cached at normalization, with a
-	// defensive extraction fallback) — mirrors checkUpstreamBlockAvailability.
-	var bn int64
-	if v := req.EvmBlockNumber(); v != nil {
-		if n64, ok := v.(int64); ok {
-			bn = n64
-		}
-	}
-	if bn <= 0 {
-		if _, x, ebn := evm.ExtractBlockReferenceFromRequest(ctx, req); ebn == nil && x > 0 {
-			bn = x
-		}
-	}
+	// defensive extraction and blockHash-index fallback) — mirrors checkUpstreamBlockAvailability.
+	_, bn := n.extractRequestBlockRefAndNumber(ctx, req)
 	if bn <= 0 {
 		return nil
 	}
@@ -4711,14 +4863,25 @@ func (n *Network) multiplexKey(ctx context.Context, req *common.NormalizedReques
 	if err != nil || key == "" {
 		return key, err
 	}
-	if d := req.Directives(); d != nil && d.UseUpstream != "" {
-		key += "|use-upstream:" + d.UseUpstream
-	}
 	// A client read of latest may serve a block above its Head's (spec
 	// §6.4 client read): it shares only with reads of latest, never with
 	// a read of its Head's number.
 	if read, _ := evm.LatestBlockRead(ctx, req); read {
 		key += "|latest"
+	}
+	// A null for a block its Head does not announce (EvmHead.Announces, as
+	// the refusal rule reads it) and the lane's view does not pin is the
+	// nodes' answer, else missing data (spec §6.4): a read shares only with
+	// reads on its side, so a read whose Head or view reached the block
+	// never takes the null of one whose had not.
+	if n.cfg != nil && n.cfg.Architecture == common.ArchitectureEvm {
+		if _, bn, err := evm.ExtractBlockReferenceFromRequest(ctx, req); err == nil && !n.requestHead(ctx, req).Announces(bn) && !req.EvmPinned(func() bool { return n.EvmPinned(selectorOf(req), bn) }) {
+			key += "|unannounced"
+		}
+	}
+	// Last: a selector may hold "|", its OR, so nothing may follow it.
+	if d := req.Directives(); d != nil && d.UseUpstream != "" {
+		key += "|use-upstream:" + d.UseUpstream
 	}
 	return key, nil
 }
@@ -5173,7 +5336,7 @@ func isFallbackTier(u common.Upstream) bool {
 // escape's.
 func (n *Network) headFirst(ctx context.Context, req *common.NormalizedRequest, attempted map[string]struct{}, bn int64) func() (common.Upstream, error) {
 	var rest []common.Upstream
-	for _, u := range req.Upstreams() {
+	for _, u := range filterHedgeSkipTags(ctx, req.SelectableUpstreams()) {
 		if _, seen := attempted[u.Id()]; !seen {
 			rest = append(rest, u)
 		}
@@ -5183,16 +5346,7 @@ func (n *Network) headFirst(ctx context.Context, req *common.NormalizedRequest, 
 	} else {
 		rest = gasShortLast(ctx, req, n.partitionUpstreamsByLatestBlock(rest, bn, creditCap(n.requestHead(ctx, req)), nil))
 	}
-	return func() (common.Upstream, error) {
-		for len(rest) > 0 {
-			u := rest[0]
-			rest = rest[1:]
-			if req.ReserveUpstream(u) {
-				return u, nil
-			}
-		}
-		return nil, common.NewErrNoUpstreamsLeftToSelect(req, "no upstream left for the refusal rule's retry")
-	}
+	return reserveFrom(req, rest, "no upstream left for the refusal rule's retry")
 }
 
 // creditCap is the highest head a credit may grant (creditedHead): Firm,
@@ -5397,8 +5551,7 @@ func (n *Network) routingBlockNumber(ctx context.Context, req *common.Normalized
 	case x > 0:
 		return x
 	case len(ref) == 66:
-		bn, _ := n.chainTracker.HeldNumber(ref)
-		return bn
+		return n.resolveBlockHashNumber(ref)
 	case ref == "latest":
 		if h := n.requestHead(ctx, req); h.Firm > 0 && h.Latest > h.Firm && evm.TagBlockNumber(ctx, req) == h.Latest {
 			return h.Latest

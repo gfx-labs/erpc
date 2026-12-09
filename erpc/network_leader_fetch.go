@@ -345,7 +345,7 @@ func (l *leaderFetch) head(m leaderMsg) {
 		return
 	}
 	now := time.Now()
-	if !in.Polled(m.Upstream, sh, nil, evm.HeaderLeader, now) {
+	if !in.Observe(evm.Observation{Upstream: m.Upstream, Header: sh, Kind: evm.HeaderLeader, SentAt: now, RecvAt: now}) {
 		count("rejected")
 		return
 	}

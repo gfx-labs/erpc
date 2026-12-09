@@ -194,7 +194,7 @@ func (s *Store) Lease(ctx context.Context, kind Kind, hash string) (release func
 	if ttl <= 0 {
 		ttl = 10 * time.Second
 	}
-	lock, err := s.conn.Lock(lctx, s.partition+"/lease/"+payloadKey(kind, hash), ttl)
+	lock, err := s.conn.Lock(lctx, s.partition+"/lease/"+payloadKey(kind, hash), ttl, 0)
 	if err != nil || lock == nil || lock.IsNil() {
 		if lctx.Err() != nil {
 			s.count(string(kind), "lease", "waited")
@@ -270,9 +270,12 @@ func (s *Store) PutFinalized(ctx context.Context, n int64, hash string) error {
 	hash = NormHash(hash)
 	// Serialize the read/compare/write across replicas. Stripe the locks so
 	// connectors retaining lock objects do not allocate one per block ever seen.
-	wctx, cancel := context.WithTimeout(ctx, time.Second)
+	// A peer holds a stripe only for one read/compare/write, so waiting the
+	// whole budget for it is cheaper than failing the promotion.
+	const finalizedLockBudget = time.Second
+	wctx, cancel := context.WithTimeout(ctx, finalizedLockBudget)
 	defer cancel()
-	lock, err := s.conn.Lock(wctx, s.partition+"/finalized/"+strconv.FormatInt(n%64, 10), 10*time.Second)
+	lock, err := s.conn.Lock(wctx, s.partition+"/finalized/"+strconv.FormatInt(n%64, 10), 10*time.Second, finalizedLockBudget)
 	if err != nil || lock == nil || lock.IsNil() {
 		s.count("index", "put", "error")
 		if err != nil {

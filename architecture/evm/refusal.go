@@ -44,7 +44,7 @@ func HeadRefusalOf(ctx context.Context, rq *common.NormalizedRequest) *common.He
 	if d := rq.Directives(); d != nil {
 		sel = d.UseUpstream
 	}
-	return rq.TakeHeadRefusal(DecideHeadRefusal(ctx, nw, common.EvmHeadOf(nw, ctx, rq), sel, bn, !AnswersAtOnce(rq)))
+	return rq.TakeHeadRefusal(DecideHeadRefusal(ctx, nw, common.EvmHeadOf(nw, ctx, rq), sel, bn, !AnswersAtOnce(rq), rq))
 }
 
 // AnswersAtOnce reports whether rq is a numbered eth_getBlockByNumber,
@@ -111,6 +111,14 @@ func IsRangeQuery(method string) bool {
 	return method == "eth_getLogs" || isTraceFilterMethod(method)
 }
 
+func isRangeRequest(rq *common.NormalizedRequest) bool {
+	if rq == nil {
+		return true
+	}
+	method, _ := rq.Method()
+	return IsRangeQuery(method)
+}
+
 // DecideHeadRefusal applies the refusal rule to block n on head h of
 // selector sel's lane; nothing on it Asks an upstream (spec §6.4). A block
 // above Firm that the lane's view pins exists: it is thin and Held,
@@ -120,14 +128,20 @@ func IsRangeQuery(method string) bool {
 // can have made since each counted report, is future at once: no counted
 // upstream can hold it yet, however stale its report, and none is Asked.
 // A report age that is unknown bounds nothing, and until the first block
-// time sample none is known (spec §6.4). With wait, an n in the near future
-// waits for the ceiling to reach it, at most W, as the lane's read ahead,
-// whose one head fetch every such read shares, and is decided again on
-// the ceiling the wait saw: still above it, n is future; Latest stays the
-// request's own (spec §7). Without wait, a near n above a report 1 bt old
-// or older, or at most 2 above the ceiling, is in the band, the cheaper way
-// to be wrong. A band block is the lane's read ahead too, in the background.
-func DecideHeadRefusal(ctx context.Context, nw common.Network, h common.EvmHead, sel string, n int64, wait bool) *common.HeadRefusal {
+// time sample none is known (spec §6.4). A near n at most 2 above the
+// ceiling on a non-range single-block read enters the band at once — a node
+// can hold such a block before a poll-only instance's report shows it, and a
+// non-AnswersAtOnce miss still sweeps and waits via bandNext instead of
+// short-circuiting to null. With wait, any other near n (range queries, or
+// single-block reads more than 2 above the ceiling) waits for the ceiling to
+// reach it, at most W, as the lane's read ahead, whose one head fetch every
+// such read shares, and is decided again on the ceiling the wait saw: still
+// above it, n is future; Latest stays the request's own (spec §7). Without
+// wait, a near n above a report 1 bt old or older is also in the band, the
+// cheaper way to be wrong. A band block is the lane's read ahead too, in the
+// background. rq, the request whose block n is, reads the pin once for all its
+// readers (NormalizedRequest.EvmPinned); nil for a range's bound.
+func DecideHeadRefusal(ctx context.Context, nw common.Network, h common.EvmHead, sel string, n int64, wait bool, rq *common.NormalizedRequest) *common.HeadRefusal {
 	net, _ := nw.(headRefuser)
 	bt, cold := health.ColdBlockTime, true
 	if net != nil {
@@ -140,7 +154,7 @@ func DecideHeadRefusal(ctx context.Context, nw common.Network, h common.EvmHead,
 	}
 	now := time.Now()
 	v := &common.HeadRefusal{Block: n, Latest: h.Latest, Rule: h.Rule(n, bt, now)}
-	if v.Rule != common.HeadServe && net != nil && net.EvmPinned(sel, n) {
+	if v.Rule != common.HeadServe && net != nil && rq.EvmPinned(func() bool { return net.EvmPinned(sel, n) }) {
 		v.Rule, v.Held, v.Ceiling = common.HeadThin, true, h.Ceiling
 		return v
 	}
@@ -148,9 +162,11 @@ func DecideHeadRefusal(ctx context.Context, nw common.Network, h common.EvmHead,
 		switch {
 		case !nearFuture(h, bt, n, now):
 			v.Rule = common.HeadFuture
-		case !wait && n-h.Ceiling <= 2:
+		case n-h.Ceiling <= 2 && (!wait || !isRangeRequest(rq)):
 			// A node can hold such a block before its report shows it, and
-			// an instance with no push feed reads reports late.
+			// an instance with no push feed reads reports late. Range queries
+			// still wait for the ceiling so a lagging node is never asked for
+			// a partial range.
 			v.Rule = common.HeadBand
 		case wait && net != nil:
 			h.Ceiling, h.OldestReportAt = net.EvmAwaitCeiling(ctx, sel, n)
@@ -196,13 +212,17 @@ func nearFuture(h common.EvmHead, bt time.Duration, n int64, now time.Time) bool
 // the head is unknown.
 func EmptyResultBeyondConfidence(ctx context.Context, rq *common.NormalizedRequest) bool {
 	v := HeadRefusalOf(ctx, rq)
-	if v == nil {
+	return v != nil && (aboveEmptyConfidence(ctx, rq, v) || v.Final())
+}
+
+// aboveEmptyConfidence reports whether rq's block, v's, is above
+// Head.Finalized under emptyResultConfidence finalizedBlock: there the
+// operator takes an empty answer as the answer.
+func aboveEmptyConfidence(ctx context.Context, rq *common.NormalizedRequest, v *common.HeadRefusal) bool {
+	cfg := rq.Network().Config()
+	if cfg == nil || cfg.Evm == nil || cfg.Evm.EmptyResultConfidence != common.AvailbilityConfidenceFinalized {
 		return false
 	}
-	if cfg := rq.Network().Config(); cfg != nil && cfg.Evm != nil && cfg.Evm.EmptyResultConfidence == common.AvailbilityConfidenceFinalized {
-		if f := common.EvmHeadOf(rq.Network(), ctx, rq).Finalized; f > 0 && v.Block > f {
-			return true
-		}
-	}
-	return v.Final()
+	f := common.EvmHeadOf(rq.Network(), ctx, rq).Finalized
+	return f > 0 && v.Block > f
 }

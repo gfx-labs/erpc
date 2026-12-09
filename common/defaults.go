@@ -1038,29 +1038,79 @@ func (c *SharedStateConfig) SetDefaults(defClusterKey string) error {
 	if c.ClusterKey == "" {
 		c.ClusterKey = defClusterKey
 	}
-	if err := c.Connector.SetDefaults(connectorScopeSharedState); err != nil {
-		return err
-	}
 	if c.FallbackTimeout == 0 {
-		// Default timeout for Redis operations (get/set/publish)
+		// Default timeout for Redis operations (lock/get/set/publish)
 		// Allow sufficient time for network latency to cloud Redis while still failing fast
 		c.FallbackTimeout = Duration(3 * time.Second)
 	}
-	if c.LockTtl == 0 {
-		// Lock TTL should be long enough to complete remote operations
-		// Provides 1s buffer beyond FallbackTimeout for get+set operations
-		c.LockTtl = Duration(4 * time.Second)
+	// Each remote call of a counter waits up to fallbackTimeout. The drivers' own
+	// get/set defaults (1s get) cut a slow backend's reconcile read short, and the
+	// push then wrote blind, so unset ones take fallbackTimeout here.
+	conn := c.Connector
+	switch conn.Driver {
+	case DriverRedis:
+		if conn.Redis == nil {
+			conn.Redis = &RedisConnectorConfig{}
+		}
+	case DriverPostgreSQL:
+		if conn.PostgreSQL == nil {
+			conn.PostgreSQL = &PostgreSQLConnectorConfig{}
+		}
+	case DriverDynamoDB:
+		if conn.DynamoDB == nil {
+			conn.DynamoDB = &DynamoDBConnectorConfig{}
+		}
 	}
-	// Foreground best-effort budgets
+	var timeouts []*Duration
+	if r := conn.Redis; r != nil {
+		timeouts = append(timeouts, &r.GetTimeout, &r.SetTimeout)
+	}
+	if p := conn.PostgreSQL; p != nil {
+		timeouts = append(timeouts, &p.GetTimeout, &p.SetTimeout)
+	}
+	if d := conn.DynamoDB; d != nil {
+		timeouts = append(timeouts, &d.GetTimeout, &d.SetTimeout)
+	}
+	for _, t := range timeouts {
+		if *t == 0 {
+			*t = c.FallbackTimeout
+		}
+	}
+	if err := conn.SetDefaults(connectorScopeSharedState); err != nil {
+		return err
+	}
+	if c.LockTtl == 0 {
+		// The lock covers the reconcile read and write, each up to fallbackTimeout,
+		// plus a 1s margin
+		c.LockTtl = 2*c.FallbackTimeout + Duration(time.Second)
+	}
 	if c.LockMaxWait == 0 {
-		// How long the foreground waits to acquire the lock before proceeding locally
+		// Below the default lockRetryInterval (500ms): a held lock gets one try
 		c.LockMaxWait = Duration(100 * time.Millisecond)
 	}
 	if c.UpdateMaxWait == 0 {
 		// How long the foreground waits for the update function before returning stale
 		c.UpdateMaxWait = Duration(50 * time.Millisecond)
 	}
+	if c.HeadMesh != nil {
+		c.HeadMesh.SetDefaults(c.ClusterKey)
+	}
 	return nil
+}
+
+func (h *HeadMeshConfig) SetDefaults(defKeyPrefix string) {
+	if h == nil {
+		return
+	}
+	if h.KeyPrefix == "" {
+		h.KeyPrefix = defKeyPrefix
+	}
+	if h.LeaseTtl == 0 {
+		h.LeaseTtl = Duration(15 * time.Second)
+	}
+	if h.FallbackAfter == 0 {
+		h.FallbackAfter = Duration(2 * time.Second)
+	}
 }
 
 func (d *DatabaseConfig) SetDefaults(defClusterKey string) error {
@@ -1853,10 +1903,11 @@ func (u *UpstreamConfig) ApplyDefaults(defaults *UpstreamConfig) error {
 	// TODO Should we refactor so this won't happen?
 	if u.Evm == nil && defaults.Evm != nil {
 		u.Evm = &EvmUpstreamConfig{
-			ChainId:             defaults.Evm.ChainId,
-			NodeType:            defaults.Evm.NodeType,
-			StatePollerInterval: defaults.Evm.StatePollerInterval,
-			StatePollerDebounce: defaults.Evm.StatePollerDebounce,
+			ChainId:                 defaults.Evm.ChainId,
+			NodeType:                defaults.Evm.NodeType,
+			StatePollerInterval:     defaults.Evm.StatePollerInterval,
+			StatePollerDebounce:     defaults.Evm.StatePollerDebounce,
+			FinalizedPollerDebounce: defaults.Evm.FinalizedPollerDebounce,
 			// Carried here rather than left to SetDefaults: by the time SetDefaults
 			// runs, MaxAvailableRecentBlocks has already been copied onto this
 			// upstream, and the legacy back-compat mapping would otherwise
@@ -1877,6 +1928,9 @@ func (u *UpstreamConfig) ApplyDefaults(defaults *UpstreamConfig) error {
 		}
 		if u.Evm.StatePollerDebounce == 0 && defaults.Evm.StatePollerDebounce != 0 {
 			u.Evm.StatePollerDebounce = defaults.Evm.StatePollerDebounce
+		}
+		if u.Evm.FinalizedPollerDebounce == 0 && defaults.Evm.FinalizedPollerDebounce != 0 {
+			u.Evm.FinalizedPollerDebounce = defaults.Evm.FinalizedPollerDebounce
 		}
 		// Must precede the MaxAvailableRecentBlocks copy below: once that value is
 		// inherited, this upstream is indistinguishable from one that set it itself,
@@ -2123,6 +2177,9 @@ func (e *EvmUpstreamConfig) SetDefaults(defaults *EvmUpstreamConfig) error {
 	}
 	if e.StatePollerDebounce == 0 && defaults != nil && defaults.StatePollerDebounce != 0 {
 		e.StatePollerDebounce = defaults.StatePollerDebounce
+	}
+	if e.FinalizedPollerDebounce == 0 && defaults != nil && defaults.FinalizedPollerDebounce != 0 {
+		e.FinalizedPollerDebounce = defaults.FinalizedPollerDebounce
 	}
 	// Static and provider-generated upstreams both inherit here. eth_getLogs
 	// splits at each upstream's own threshold, so a provider upstream left at 0
@@ -3088,6 +3145,16 @@ func (h *HedgePolicyConfig) SetDefaults(defaults *HedgePolicyConfig) error {
 			h.MaxCount = 1
 		}
 	}
+	if h.SkipTags == nil && defaults != nil && len(defaults.SkipTags) > 0 {
+		h.SkipTags = make([]string, len(defaults.SkipTags))
+		copy(h.SkipTags, defaults.SkipTags)
+	}
+	if !h.skipOnRetrySet && !h.SkipOnRetry && defaults != nil && defaults.SkipOnRetry {
+		h.SkipOnRetry = true
+	}
+	if !h.stopOnFastFailureSet && !h.StopOnFastFailure && defaults != nil && defaults.StopOnFastFailure {
+		h.StopOnFastFailure = true
+	}
 
 	return nil
 }
@@ -3421,6 +3488,13 @@ func overlayConsensusPolicy(base, child *ConsensusPolicyConfig) {
 	if child.fireAndForgetSet {
 		base.FireAndForget = child.FireAndForget
 		base.fireAndForgetSet = true
+	}
+	if child.lazyParticipantsSet {
+		base.LazyParticipants = child.LazyParticipants
+		base.lazyParticipantsSet = true
+	}
+	if child.TiebreakerDelay != nil {
+		base.TiebreakerDelay = child.TiebreakerDelay.Copy()
 	}
 	if child.MaxWaitOnResult != nil {
 		base.MaxWaitOnResult = child.MaxWaitOnResult.Copy()

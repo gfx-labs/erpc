@@ -14,8 +14,8 @@ import (
 	"github.com/rs/zerolog"
 )
 
-// Regression: real connector connectTask writer, real
-// initializer state transitions, concurrent public borrowed-client getter.
+// Regression: real connector connectTask writer, real initializer state
+// transitions, concurrent readers of the published client.
 func TestRedisConnector_ClientReconnectRace(t *testing.T) {
 	m := miniredis.RunT(t)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -34,7 +34,7 @@ func TestRedisConnector_ClientReconnectRace(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for ctx.Err() == nil {
-				_ = r.Client()
+				_ = r.client.Load()
 				_ = r.checkReady() // also walks Initializer.Errors
 			}
 		}()
@@ -42,7 +42,7 @@ func TestRedisConnector_ClientReconnectRace(t *testing.T) {
 	for i := 0; i < 100; i++ {
 		// Closing a redis.Client is concurrency safe. It makes the existing
 		// connection unhealthy so the production reconnect branch replaces it.
-		if c := r.Client(); c != nil {
+		if c := r.client.Load(); c != nil {
 			_ = c.Close()
 		}
 		r.initializer.MarkTaskAsFailed(task.Name, errors.New("connection closed"))
