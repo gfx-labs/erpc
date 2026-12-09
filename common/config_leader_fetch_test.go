@@ -41,4 +41,24 @@ func TestEvmLeaderFetchConfig(t *testing.T) {
 		e.ChainTracker.LeaderFetch.MinStaleAfter = Duration(-1)
 		require.ErrorContains(t, e.Validate(), "minStaleAfter")
 	})
+
+	t.Run("head mesh excludes leader fetch", func(t *testing.T) {
+		on := true
+		leader := &EvmNetworkConfig{ChainTracker: &EvmChainTrackerConfig{LeaderFetch: &EvmLeaderFetchConfig{Enabled: true}}}
+		cfg := func(mesh bool, p *ProjectConfig) *Config {
+			ss := &SharedStateConfig{}
+			if mesh {
+				ss.HeadMesh = &HeadMeshConfig{Enabled: &on}
+			}
+			return &Config{Database: &DatabaseConfig{SharedState: ss}, Projects: []*ProjectConfig{p}}
+		}
+		network := &ProjectConfig{Id: "main", Networks: []*NetworkConfig{{Architecture: ArchitectureEvm, Evm: leader}}}
+		defaults := &ProjectConfig{Id: "main", NetworkDefaults: &NetworkDefaults{Evm: leader}}
+		meshOnly := &ProjectConfig{Id: "main", Networks: []*NetworkConfig{{Architecture: ArchitectureEvm, Evm: &EvmNetworkConfig{}}}}
+
+		require.ErrorContains(t, cfg(true, network).validateHeadLeaderExclusive(), "headMesh")
+		require.ErrorContains(t, cfg(true, defaults).validateHeadLeaderExclusive(), "networkDefaults")
+		require.NoError(t, cfg(false, network).validateHeadLeaderExclusive())
+		require.NoError(t, cfg(true, meshOnly).validateHeadLeaderExclusive())
+	})
 }

@@ -55,6 +55,9 @@ func (c *Config) Validate() error {
 	} else {
 		return fmt.Errorf("projects config is required")
 	}
+	if err := c.validateHeadLeaderExclusive(); err != nil {
+		return err
+	}
 	if c.RateLimiters != nil {
 		if err := c.RateLimiters.Validate(); err != nil {
 			return err
