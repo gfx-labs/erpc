@@ -82,7 +82,10 @@ func newLeaderFetch(n *Network) *leaderFetch {
 	ssr := n.upstreamsRegistry.SharedStateRegistry()
 	conn := ssr.Connector()
 	bus, ok := conn.(data.BlobPubSub)
-	if !ok || !data.SupportsLeases(conn) || !data.SupportsBlobPubSub(conn) {
+	// The registry's instance id names this replica in leases and messages;
+	// Head Mesh owns it.
+	ids, idOk := ssr.(data.HeadMeshRegistry)
+	if !ok || !idOk || !data.SupportsLeases(conn) || !data.SupportsBlobPubSub(conn) {
 		n.logger.Warn().Msg("evm.chainTracker.leaderFetch is enabled but the shared state connector cannot grant leases and fan out messages (use redis); every instance runs its own block clock")
 		return nil
 	}
@@ -100,7 +103,7 @@ func newLeaderFetch(n *Network) *leaderFetch {
 		bus:        bus,
 		leaseKey:   base + "/lease",
 		channel:    base + "/heads",
-		instanceId: ssr.InstanceId(),
+		instanceId: ids.HeadMeshInstanceID(),
 		leaseTtl:   ttl,
 		minStale:   minStale,
 	}

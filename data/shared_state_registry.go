@@ -45,8 +45,6 @@ type SharedStateRegistry interface {
 	Connector() Connector
 	// ClusterKey namespaces every key of this registry.
 	ClusterKey() string
-	// InstanceId identifies this instance in what it writes (diagnostics).
-	InstanceId() string
 	// Wait waits, once appCtx ended, until no counter refresh runs (each
 	// runs its caller's fetch, at most its fallback timeout); none starts
 	// after.
@@ -333,8 +331,6 @@ func (r *sharedStateRegistry) GetUpdateMaxWait() time.Duration {
 func (r *sharedStateRegistry) Connector() Connector { return r.connector }
 
 func (r *sharedStateRegistry) ClusterKey() string { return r.clusterKey }
-
-func (r *sharedStateRegistry) InstanceId() string { return r.instanceId }
 
 var _ HeadMeshRegistry = (*sharedStateRegistry)(nil)
 
