@@ -443,8 +443,8 @@ func TestLeaderFetch_FollowerDemandDrivesFullFetchAcrossQuietSpell(t *testing.T)
 		if err != nil {
 			return false
 		}
-		defer resp.Body.Close()
-		return resp.StatusCode == http.StatusOK
+		ok := resp.StatusCode == http.StatusOK
+		return resp.Body.Close() == nil && ok
 	}, 2*time.Second, 50*time.Millisecond)
 	for _, v := range c.vendors {
 		require.Zero(t, v.NumberCalls(head, true, from, time.Now()), "the seeded block is served from the shared cache")
