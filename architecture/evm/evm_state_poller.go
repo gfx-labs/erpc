@@ -90,6 +90,10 @@ type EvmStatePoller struct {
 	// ticker goroutine is bound to appCtx and has no other stop mechanism, so
 	// spawning a duplicate would poll the upstream forever.
 	started atomic.Bool
+	// demand is the network's poll demand (BindDemand): the loops poll only
+	// at a tick with demand. Nil until the upstream joins a network, when
+	// they poll at every tick.
+	demand atomic.Pointer[common.PollDemand]
 	// bg runs every goroutine of the poller: its loop, Ask fetches,
 	// verifications and probes. Wait waits for them once appCtx ended.
 	bg util.Goroutines
@@ -151,6 +155,12 @@ type EvmStatePoller struct {
 	// pushedAt is the unix nanoseconds the upstream's last pushed head
 	// passed intake (Pushed); 0 before any.
 	pushedAt atomic.Int64
+	// lastPollAt tracks the latest head evidence timestamp already consumed
+	// by a state poll pass (poll), preserving monotonic clock precision so
+	// pollLoop's next Ask requires evidence strictly newer than the prior
+	// pass instead of skipping an entire interval on µs ticker jitter.
+	lastPollAtMu sync.Mutex
+	lastPollAt   time.Time
 
 	// callGasCap is the upstream's measured eth_call gas cap, 0 while
 	// unknown; callGasCapAt is the unix nanoseconds its last probe started,
@@ -176,13 +186,15 @@ type EvmStatePoller struct {
 	sharedStateRegistry data.SharedStateRegistry
 
 	// Regional Redis Head Mesh (opt-in via sharedState.headMesh.enabled).
-	sharedHead        data.SharedHeadVariable
-	headMeshCfg       *common.HeadMeshConfig
-	headMeshMu        sync.RWMutex
-	sharedHeadHeader  SourceHeader
-	sharedHeadAt      time.Time
-	sharedHeadRecvAt  time.Time
-	headMeshStartedAt time.Time
+	sharedHead         data.SharedHeadVariable
+	headMeshCfg        *common.HeadMeshConfig
+	headMeshMu         sync.RWMutex
+	sharedHeadHeader   SourceHeader
+	sharedHeadAt       time.Time
+	sharedHeadRecvAt   time.Time
+	sharedHeadBy       string // publisher of the last shared head
+	sharedHeadRun      int
+	headMeshLeaseUntil time.Time // while this pod holds the lease it never follows
 
 	stateMu sync.RWMutex
 
@@ -286,6 +298,10 @@ func (e *EvmStatePoller) Bootstrap(ctx context.Context) error {
 		e.logger.Debug().Msg("skipping evm state poller for upstream as interval is 0")
 		return nil
 	}
+	if e.skipped() {
+		e.logger.Debug().Msg("skipping evm state poller for upstream as skipStatePoller is set")
+		return nil
+	}
 
 	e.logger.Debug().Msgf("bootstrapping evm state poller to track upstream latest/finalized blocks and syncing states")
 
@@ -328,20 +344,54 @@ func (e *EvmStatePoller) Wait() {
 	}
 }
 
-// pollLoop runs a full state poll every interval (spec §6.8): its latest
-// part is met by any local fetch sent within latestPace.
-func (e *EvmStatePoller) pollLoop(interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+// BindDemand gates the poll loops on the network's poll demand.
+func (e *EvmStatePoller) BindDemand(d *common.PollDemand) {
+	if e.IsObjectNull() {
+		return
+	}
+	e.demand.Store(d)
+}
+
+// demandTick waits for the next tick of ticker that polls (spec §6.8 poll
+// demand): one with demand, or the wake that pays an owed one, after which
+// the next tick is a full interval later. False once appCtx ended.
+func (e *EvmStatePoller) demandTick(ticker *time.Ticker, interval time.Duration) bool {
+	// woken is set while a tick is owed: the wake that pays it closes it.
+	var woken <-chan struct{}
 	for {
 		select {
 		case <-e.appCtx.Done():
-			e.logger.Debug().Msg("shutting down evm state poller due to app context interruption")
-			return
+			return false
 		case <-ticker.C:
+			// The network binds demand after the loop starts (the
+			// upstream bootstraps before it joins): read it at the tick.
+			d := e.demand.Load()
+			if d == nil || d.Tick(time.Now()) {
+				return true
+			}
+			// Woken before Active: a wake latches active before it closes
+			// Woken, so a wake that Active misses closes woken.
+			woken = d.Woken()
+			if !d.Active() {
+				continue
+			}
+		case <-woken:
 		}
+		ticker.Reset(interval)
+		return true
+	}
+}
+
+// pollLoop runs a full state poll every interval while the network has
+// poll demand (spec §6.8): its latest part is met by any local fetch sent
+// within latestPace.
+func (e *EvmStatePoller) pollLoop(interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for e.demandTick(ticker, interval) {
 		e.pollPass(interval)
 	}
+	e.logger.Debug().Msg("shutting down evm state poller due to app context interruption")
 }
 
 // pollPass is one full state poll, its latest part met by any local fetch
@@ -367,7 +417,7 @@ func (e *EvmStatePoller) pollPass(interval time.Duration) {
 
 	nctx, cancel := context.WithTimeout(e.appCtx, timeout)
 	defer cancel()
-	if err := e.poll(nctx, e.latestPace(interval)); err != nil {
+	if err := e.poll(nctx, e.latestPace(interval), e.loadPollAt(), true); err != nil {
 		if errors.Is(nctx.Err(), context.Canceled) {
 			e.logger.Info().Err(err).
 				Msgf("shutting down evm state poller due to context cancellation (e.g. app exiting)")
@@ -375,6 +425,24 @@ func (e *EvmStatePoller) pollPass(interval time.Duration) {
 			e.logger.Warn().Err(err).Msgf("failed to poll evm state")
 		}
 	}
+}
+
+func (e *EvmStatePoller) loadPollAt() time.Time {
+	e.lastPollAtMu.Lock()
+	at := e.lastPollAt
+	e.lastPollAtMu.Unlock()
+	return at
+}
+
+func (e *EvmStatePoller) recordPollAt(at time.Time, onlyIfZero bool) {
+	if at.IsZero() {
+		return
+	}
+	e.lastPollAtMu.Lock()
+	if (!onlyIfZero || e.lastPollAt.IsZero()) && at.After(e.lastPollAt) {
+		e.lastPollAt = at
+	}
+	e.lastPollAtMu.Unlock()
 }
 
 // latestPace is how old a local fetch may be and still meet a full poll's
@@ -432,14 +500,17 @@ func (e *EvmStatePoller) bindPolledLocked() {
 // Poll fetches the upstream's state: latest, finalized, syncing and the
 // earliest probes.
 func (e *EvmStatePoller) Poll(ctx context.Context) error {
-	return e.poll(ctx, 0)
+	return e.poll(ctx, 0, time.Time{}, false)
 }
 
 // poll is Poll with its latest part met by a local fetch sent within
-// latestPace (at least the cadence): requests that Ask the upstream often
-// enough keep its hash vote as fresh as the interval poll would, and the
-// poll sends no latest fetch of its own (spec §6.8 periodic poll).
-func (e *EvmStatePoller) poll(ctx context.Context, latestPace time.Duration) error {
+// latestPace (at least the cadence) and strictly after after: requests that
+// Ask the upstream often enough keep its hash vote as fresh as the interval
+// poll would, and the poll sends no latest fetch of its own (spec §6.8
+// periodic poll). advancePollAt advances lastPollAt unconditionally (used by
+// periodic pollPass); explicit Poll calls only seed lastPollAt when still zero
+// so mid-interval manual/retry polls can still satisfy the next scheduled tick.
+func (e *EvmStatePoller) poll(ctx context.Context, latestPace time.Duration, after time.Time, advancePollAt bool) error {
 	var wg sync.WaitGroup
 	var errs []error
 	ermu := &sync.Mutex{}
@@ -455,7 +526,9 @@ func (e *EvmStatePoller) poll(ctx context.Context, latestPace time.Duration) err
 		defer wg.Done()
 		actx, cancel := context.WithTimeout(ctx, e.sharedStateRegistry.GetUpdateMaxWait())
 		defer cancel()
-		err := e.Ask(actx, common.HeadNeedHash, latestPace, time.Time{}, common.AskPoll).Err
+		ans := e.Ask(actx, common.HeadNeedHash, latestPace, after, common.AskPoll)
+		e.recordPollAt(ans.At, !advancePollAt)
+		err := ans.Err
 		if err != nil && actx.Err() != nil && ctx.Err() == nil {
 			return
 		}
@@ -906,7 +979,7 @@ var errHeldNotFound = errors.New("node answered no block")
 // the head schedule's single flight and backoff stay the polls' (§6.8).
 func (e *EvmStatePoller) FetchHeld(ctx context.Context, number uint64) common.HeadAnswer {
 	bound := e.pollSrc.Load()
-	if e.IsObjectNull() || !e.askable() || bound == nil {
+	if e.IsObjectNull() || !e.askable() || e.skipped() || bound == nil {
 		return common.HeadAnswer{Outcome: common.AskBackoff}
 	}
 	ctx, cancel := context.WithTimeout(ctx, askTimeout)
@@ -931,6 +1004,13 @@ func (e *EvmStatePoller) FetchHeld(ctx context.Context, number uint64) common.He
 // askable: the poller has a latest counter to Ask for.
 func (e *EvmStatePoller) askable() bool {
 	return e.latestBlockShared != nil
+}
+
+// skipped: skipStatePoller is set, so no Ask, finalized refresh or poll
+// sends the upstream a request; pushed heads still land.
+func (e *EvmStatePoller) skipped() bool {
+	cfg := e.upstream.Config()
+	return cfg != nil && cfg.Evm.StatePollerSkipped()
 }
 
 // AskHook, when set, hears how each Ask of a poller was met. Tests use it
@@ -960,7 +1040,7 @@ func (e *EvmStatePoller) ask(ctx context.Context, need common.HeadNeed, pace tim
 	switch {
 	case reason == common.AskPoll && e.pushMeets(need, pace, after):
 		outcome, at, inHand = common.AskPushed, time.Unix(0, e.pushedAt.Load()), true
-	case e.askable():
+	case e.askable() && !e.skipped():
 		f, outcome, at, inHand = e.askFetch(ctx, trace.SpanContextFromContext(ctx), need, pace, after, reason)
 	}
 	// An idle wait is a backoff to every caller; only the metric tells
@@ -969,7 +1049,7 @@ func (e *EvmStatePoller) ask(ctx context.Context, need common.HeadNeed, pace tim
 	if outcome == askIdle {
 		outcome = common.AskBackoff
 	}
-	e.askCounts.Inc(telemetry.MetricHeadAskTotal, askCount{e.projectId, e.netLabel(), reason, label}, askCountLabels)
+	e.askCounts.Inc(telemetry.MetricHeadAskTotal, askCount{e.projectId, e.netLabel(), e.upstream.Id(), reason, label}, askCountLabels)
 	if hook := AskHook.Load(); hook != nil {
 		(*hook)(e, AskMet{Reason: reason, After: after, Outcome: outcome, At: at, InHand: inHand})
 	}
@@ -995,13 +1075,13 @@ func (e *EvmStatePoller) pushMeets(need common.HeadNeed, pace time.Duration, aft
 
 // askCount is one series of erpc_head_ask_total.
 type askCount struct {
-	project, network string
-	reason           common.AskReason
-	outcome          common.AskOutcome
+	project, network, upstream string
+	reason                     common.AskReason
+	outcome                    common.AskOutcome
 }
 
 func askCountLabels(k askCount) []string {
-	return []string{k.project, k.network, string(k.reason), string(k.outcome)}
+	return []string{k.project, k.network, k.upstream, string(k.reason), string(k.outcome)}
 }
 
 // askIdle labels, in erpc_head_ask_total only, an Ask the idle wait alone
@@ -1039,14 +1119,57 @@ func (e *EvmStatePoller) askFetch(ctx context.Context, parent trace.SpanContext,
 			return nil, common.AskSharedFresh, at, true
 		}
 	}
-	if at, ok := e.tryHeadMeshAnswer(ctx, need, pace, after, reason); ok {
+	if at, ok := e.tryHeadMeshFresh(need, pace, after, now); ok {
 		return nil, common.AskSharedFresh, at, true
 	}
-	f, outcome, at, inHand, start := e.headAsk.meet(need, pace, after, now, cadence, e.headBenched(), parent)
+	benched := e.headBenched()
+	if e.sharedHead != nil && need != common.HeadNeedFork && (reason == common.AskPoll || reason == common.AskClock) {
+		// Resolve locally before touching the Redis Head Mesh lease so a pod
+		// with an in-flight fetch, a fresh local fetch, or active failure/idle
+		// backoff never acquires or renews the regional leader lease without
+		// starting an upstream fetch.
+		if f, outcome, at, inHand, handled := e.headAsk.meetExisting(need, pace, after, now, cadence, benched); handled {
+			return f, outcome, at, inHand
+		}
+		if at, ok := e.tryHeadMeshLease(ctx, pace); ok {
+			return nil, common.AskSharedFresh, at, true
+		}
+		now = time.Now()
+	}
+	f, outcome, at, inHand, start := e.headAsk.meet(need, pace, after, now, cadence, benched, parent)
 	if start {
 		e.startFetch(f)
 	}
 	return f, outcome, at, inHand
+}
+
+// meetExisting reports whether an in-flight fetch, a recent local fetch, or
+// an active failure/idle backoff already resolves the Ask without starting a
+// new upstream fetch.
+func (a *headAsk) meetExisting(need common.HeadNeed, pace time.Duration, after, now time.Time, cadence time.Duration, benched bool) (f *headFetch, outcome common.AskOutcome, at time.Time, inHand, handled bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.meetExistingLocked(need, pace, after, now, cadence, benched)
+}
+
+func (a *headAsk) meetExistingLocked(need common.HeadNeed, pace time.Duration, after, now time.Time, cadence time.Duration, benched bool) (f *headFetch, outcome common.AskOutcome, at time.Time, inHand, handled bool) {
+	switch {
+	case need == common.HeadNeedFork && a.lastFork != nil && withinPace(a.lastFork.sent, after, now, pace):
+		return a.lastFork, common.AskInflight, a.lastFork.sent, a.lastFork != a.inflight, true
+	case a.inflight != nil && need != common.HeadNeedFork:
+		return a.inflight, common.AskInflight, a.inflight.sent, false, true
+	// Any outcome debounces for the pace; node failures and a benched
+	// upstream's idle answers back off further, by age alone: a caller
+	// whose after is that fetch's send still waits the backoff out.
+	case a.last != nil && need != common.HeadNeedFork && withinPace(a.last.sent, after, now, pace):
+		return a.last, common.AskInflight, a.last.sent, true, true
+	case a.last != nil && a.waits(benched) > 0 && now.Sub(a.last.sent) < backoffDelay(cadence, a.waits(benched)):
+		if a.failures == 0 {
+			return nil, askIdle, time.Time{}, false, true
+		}
+		return nil, common.AskBackoff, time.Time{}, false, true
+	}
+	return nil, "", time.Time{}, false, false
 }
 
 // meet returns the fetch that meets need at pace after after, under a.mu;
@@ -1055,26 +1178,17 @@ func (e *EvmStatePoller) askFetch(ctx context.Context, parent trace.SpanContext,
 func (a *headAsk) meet(need common.HeadNeed, pace time.Duration, after, now time.Time, cadence time.Duration, benched bool, parent trace.SpanContext) (f *headFetch, outcome common.AskOutcome, at time.Time, inHand, start bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	switch {
-	case need == common.HeadNeedFork && a.lastFork != nil && withinPace(a.lastFork.sent, after, now, pace):
-		return a.lastFork, common.AskInflight, a.lastFork.sent, a.lastFork != a.inflight, false
-	case a.inflight != nil && need == common.HeadNeedFork:
+	if need == common.HeadNeedFork && a.inflight != nil {
+		if a.lastFork != nil && withinPace(a.lastFork.sent, after, now, pace) {
+			return a.lastFork, common.AskInflight, a.lastFork.sent, a.lastFork != a.inflight, false
+		}
 		if a.inflight.next == nil {
 			a.inflight.next = &headFetch{fork: true, done: make(chan struct{}), parent: parent}
 		}
 		return a.inflight.next, common.AskFetched, time.Time{}, false, false
-	case a.inflight != nil:
-		return a.inflight, common.AskInflight, a.inflight.sent, false, false
-	// Any outcome debounces for the pace; node failures and a benched
-	// upstream's idle answers back off further, by age alone: a caller
-	// whose after is that fetch's send still waits the backoff out.
-	case a.last != nil && need != common.HeadNeedFork && withinPace(a.last.sent, after, now, pace):
-		return a.last, common.AskInflight, a.last.sent, true, false
-	case a.last != nil && a.waits(benched) > 0 && now.Sub(a.last.sent) < backoffDelay(cadence, a.waits(benched)):
-		if a.failures == 0 {
-			return nil, askIdle, time.Time{}, false, false
-		}
-		return nil, common.AskBackoff, time.Time{}, false, false
+	}
+	if f, outcome, at, inHand, handled := a.meetExistingLocked(need, pace, after, now, cadence, benched); handled {
+		return f, outcome, at, inHand, false
 	}
 	f = &headFetch{sent: now, fork: need == common.HeadNeedFork, done: make(chan struct{}), parent: parent}
 	a.inflight = f
@@ -1387,7 +1501,7 @@ func nodeFailedPoll(err error) bool {
 // upstream has no finalized poll to refresh: its finalized tag is given up
 // (spec §6.8).
 func (e *EvmStatePoller) RefreshFinalized(ctx context.Context, maxAge time.Duration) (fetched bool) {
-	if e.IsObjectNull() || e.finalizedBlockShared == nil || e.givenUp(&e.finalizedGiveUp) {
+	if e.IsObjectNull() || e.finalizedBlockShared == nil || e.skipped() || e.givenUp(&e.finalizedGiveUp) {
 		return false
 	}
 	if maxAge <= 0 {
@@ -2048,7 +2162,7 @@ func absInt64(v int64) int64 {
 }
 
 func (e *EvmStatePoller) PollFinalizedBlockNumber(ctx context.Context) (int64, error) {
-	if e.givenUp(&e.finalizedGiveUp) {
+	if e.skipped() || e.givenUp(&e.finalizedGiveUp) {
 		return 0, nil
 	}
 	ctx, span := common.StartDetailSpan(ctx, "EvmStatePoller.PollFinalizedBlockNumber",
@@ -2472,28 +2586,23 @@ func (e *EvmStatePoller) initializeEarliestBlockDetectionAndStartScheduler(ctx c
 func (e *EvmStatePoller) runPeriodicEarliestBlockBoundUpdateLoop(probe common.EvmAvailabilityProbeType, rate time.Duration) {
 	ticker := time.NewTicker(rate)
 	defer ticker.Stop()
-	for {
-		select {
-		case <-e.appCtx.Done():
-			return
-		case <-ticker.C:
-			// A search gets half a period. Without a deadline here it gets only
-			// sharedState.fallbackTimeout (3s by default), and a node with slow
-			// probes cannot finish ~30 of them in that time.
-			// Staleness is a quarter period: the counter dates each attempt after
-			// its tick, so with staleness = rate the next tick read it as fresh
-			// and searches ran every other tick, failed ones too. A report from
-			// another instance in the last quarter still skips the tick.
-			ctx, cancel := context.WithTimeout(e.appCtx, rate/2)
-			_, err := e.PollEarliestBlockNumber(ctx, probe, rate/4)
-			cancel()
-			if err != nil {
-				e.logger.Debug().
-					Err(err).
-					Str("probe", string(probe)).
-					Str("upstreamId", e.upstream.Config().Id).
-					Msg("earliest block update cycle failed; will retry")
-			}
+	for e.demandTick(ticker, rate) {
+		// A search gets half a period. Without a deadline here it gets only
+		// sharedState.fallbackTimeout (3s by default), and a node with slow
+		// probes cannot finish ~30 of them in that time.
+		// Staleness is a quarter period: the counter dates each attempt after
+		// its tick, so with staleness = rate the next tick read it as fresh
+		// and searches ran every other tick, failed ones too. A report from
+		// another instance in the last quarter still skips the tick.
+		ctx, cancel := context.WithTimeout(e.appCtx, rate/2)
+		_, err := e.PollEarliestBlockNumber(ctx, probe, rate/4)
+		cancel()
+		if err != nil {
+			e.logger.Debug().
+				Err(err).
+				Str("probe", string(probe)).
+				Str("upstreamId", e.upstream.Config().Id).
+				Msg("earliest block update cycle failed; will retry")
 		}
 	}
 }
@@ -2746,7 +2855,7 @@ func (e *EvmStatePoller) fetchBlock(ctx context.Context, ref string, policies co
 		return polledBlock{}, jrr.Error
 	}
 
-	if jrr.IsResultEmptyish(ctx) {
+	if jrr.ResultPresence("eth_getBlockByNumber", ctx) != common.ResultPresent {
 		return polledBlock{}, nil
 	}
 
@@ -2930,7 +3039,7 @@ func (e *EvmStatePoller) checkBlockHeaderProbe(ctx context.Context, block int64)
 	if err != nil || jrr == nil || jrr.Error != nil {
 		return false, nil
 	}
-	if jrr.IsResultEmptyish(ctx) {
+	if jrr.ResultPresence("eth_getBlockByNumber", ctx) != common.ResultPresent {
 		return false, nil
 	}
 	return true, nil
@@ -2960,7 +3069,7 @@ func (e *EvmStatePoller) fetchBlockHashByNumber(ctx context.Context, block int64
 	if err != nil || jrr == nil || jrr.Error != nil {
 		return "", false, nil
 	}
-	if jrr.IsResultEmptyish(ctx) {
+	if jrr.ResultPresence("eth_getBlockByNumber", ctx) != common.ResultPresent {
 		return "", false, nil
 	}
 	hash, err := jrr.PeekStringByPath(ctx, "hash")
@@ -3165,7 +3274,11 @@ func (e *EvmStatePoller) checkTraceDataProbe(ctx context.Context, block int64) (
 			// Otherwise, treat as not available for this attempt
 			return false, false
 		}
-		if jrr.IsResultEmptyish(ctx) {
+		// All three trace probe methods (trace_block, debug_traceBlockByHash,
+		// trace_replayBlockTransactions) return JSON arrays of trace records.
+		// Require a non-empty JSON array so scalar placeholders ("0x", "0x0")
+		// or empty arrays ("[]") never prematurely advance the trace floor.
+		if !jrr.HasNonEmptyArrayResult() {
 			return false, false
 		}
 		return true, false

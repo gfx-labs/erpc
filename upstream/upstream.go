@@ -72,7 +72,7 @@ func classifyUpstreamOutcome(resp *common.NormalizedResponse, err error) common.
 		}
 		return common.UpstreamOutcomeServerError
 	}
-	if resp != nil && resp.IsResultEmptyish() {
+	if resp != nil && resp.ResultPresence() != common.ResultPresent {
 		return common.UpstreamOutcomeEmpty
 	}
 	return common.UpstreamOutcomeSuccess
@@ -215,6 +215,9 @@ type Upstream struct {
 	evmMulticall3        *evm.Multicall3Batcher
 	// True after successful chainId detection/validation; enables short-circuit in EvmGetChainId.
 	chainIdValidated atomic.Bool
+	// chainIdUnsupportedLogged: the configured chainId stood in for an
+	// eth_chainId the endpoint does not serve, and that was logged.
+	chainIdUnsupportedLogged atomic.Bool
 	// Highest block at which the integrity state probe PROVED this upstream
 	// holds the state trie (0 = never proven). See EvmStateProvenBlock.
 	stateProvenBlock atomic.Int64
@@ -1009,8 +1012,17 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 					upstreamHedges,
 				)
 			} else {
-				emptyish := nrs.IsResultEmptyish()
-				if emptyish {
+				presence := nrs.ResultPresence(ctx)
+				telemetry.CounterHandle(telemetry.MetricUpstreamResultPresenceTotal,
+					u.ProjectId,
+					u.VendorName(),
+					u.NetworkLabel(),
+					cfg.Id,
+					method,
+					finality.String(),
+					presence.String(),
+				).Inc()
+				if presence != common.ResultPresent {
 					telemetry.MetricUpstreamEmptyResponseTotal.WithLabelValues(
 						u.ProjectId,
 						u.VendorName(),
@@ -1022,9 +1034,11 @@ func (u *Upstream) Forward(ctx context.Context, nrq *common.NormalizedRequest, b
 						nrq.AgentName(),
 					).Inc()
 				}
-				// Empty responses shouldn't contribute to latency quantiles — fast empty
-				// returns reflect data absence, not superior upstream performance.
-				timer.ObserveDuration(isSuccess && !emptyish)
+				// Absent (null) responses reflect missing data rather than genuine execution
+				// speed, so exclude them from latency quantiles; valid scalar zeros and empty
+				// sets (ResultPresent / ResultEmptySet) are real work and DO update quantiles,
+				// preventing empty-sketch scoring inversions.
+				timer.ObserveDuration(isSuccess && presence != common.ResultAbsent)
 			}
 
 			if isSuccess {
@@ -1477,6 +1491,15 @@ func (u *Upstream) detectFeatures(ctx context.Context) error {
 			cfg.Evm = &common.EvmUpstreamConfig{}
 		}
 		nid, err := u.EvmGetChainId(ctx)
+		if err != nil && cfg.Evm.ChainId > 0 && common.HasErrorCode(err, common.ErrCodeEndpointUnsupported) {
+			// A send-only endpoint (e.g. a sequencer) refuses eth_chainId; the
+			// configured chain id stands, as no answer contradicts it.
+			if u.chainIdUnsupportedLogged.CompareAndSwap(false, true) {
+				u.logger.Info().Err(err).Int64("chainId", cfg.Evm.ChainId).
+					Msg("upstream does not support eth_chainId, registering it with the configured chainId")
+			}
+			nid, err = strconv.FormatInt(cfg.Evm.ChainId, 10), nil
+		}
 		if err != nil {
 			// RPC / network failure — potentially transient (provider outage,
 			// rate limit during startup, DNS blip). Leave the init error

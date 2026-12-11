@@ -155,14 +155,17 @@ type ChainTracker struct {
 	pending   map[string]*node // source upstream id -> a vote its walk holds back
 	// voteAt and pendingAt are the evidence times of votes and pending
 	// votes: a poll's send time, a push's receive time (spec §6.4).
-	voteAt      map[string]time.Time
-	pendingAt   map[string]time.Time
-	settle      *settleState // §6 rule 5; nil until the first round
-	pins        []*node      // root..head, parentHash-linked
-	pendingMove *move        // committed move awaiting publish/signalMove
-	maxHeld     *chainHeader
-	wakeAt      time.Time
-	wake        *time.Timer
+	voteAt         map[string]time.Time
+	pendingAt      map[string]time.Time
+	pendingHeld    map[string]bool
+	headVoted      bool
+	headReportedAt atomic.Int64
+	settle         *settleState // §6 rule 5; nil until the first round
+	pins           []*node      // root..head, parentHash-linked
+	pendingMove    *move        // committed move awaiting publish/signalMove
+	maxHeld        *chainHeader
+	wakeAt         time.Time
+	wake           *time.Timer
 	// clock is the lane's block clock (spec §6.8): it fetches the next
 	// block's head when no push brings it.
 	clock headClock
@@ -406,6 +409,16 @@ func (s *feedState) pinAt(n uint64) *chainHeader {
 	return nil
 }
 
+// pinByHash returns the pinned header whose full 32-byte hash equals want, or nil.
+func (s *feedState) pinByHash(want [32]byte) *chainHeader {
+	for i := len(s.pins) - 1; i >= 0; i-- {
+		if s.pins[i].hash == want {
+			return s.pins[i]
+		}
+	}
+	return nil
+}
+
 // pinned is c's header while c is pinned.
 func (s *feedState) pinned(c indexer.Cursor) *chainHeader {
 	if h := s.pinAt(c.Number); h != nil && h.hash == c.Hash {
@@ -635,6 +648,8 @@ func (t *ChainTracker) clear() {
 	t.pending = make(map[string]*node)
 	t.voteAt = make(map[string]time.Time)
 	t.pendingAt = make(map[string]time.Time)
+	t.pendingHeld = make(map[string]bool)
+	t.headVoted = false
 	t.arrivals = make(map[string]arrivalSeen)
 	t.clock.reset()
 	t.readAhead.Store(0)
@@ -968,9 +983,12 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 	if nd != nil && nd.h.number != h.number {
 		return
 	}
-	// A header verifies when any held copy of its hash does.
+	// A header verifies when any held copy of its hash does; record the exact
+	// copy whose hash recomputed so verified field checks (such as saysEmpty)
+	// read that authentic copy rather than an earlier unverified copy's fields.
 	if nd != nil && nd.h != h && !nd.h.verified.Load() && !bytes.Equal(nd.h.raw, h.raw) {
 		if h.verify(t.chainID()); h.verified.Load() {
+			nd.h.verifiedCopy.Store(h)
 			nd.h.verified.Store(true)
 			t.headersVerified().Store(true)
 		}
@@ -1037,6 +1055,7 @@ func (t *ChainTracker) handleHeader(msg trackerMsg) {
 	// Rule 3: the vote moves once its walk ends; until then the previous
 	// one stays.
 	t.pending[msg.upstream], t.pendingAt[msg.upstream] = nd, msg.at
+	t.pendingHeld[msg.upstream] = msg.via == HeaderHeld
 }
 
 // moveVotes ends the walks nothing waits on and moves the votes whose walks
@@ -1053,14 +1072,20 @@ func (t *ChainTracker) promote() {
 		if !t.alive(nd) {
 			delete(t.pending, u)
 			delete(t.pendingAt, u)
+			delete(t.pendingHeld, u)
 			continue
 		}
 		if t.walking(nd) {
 			continue
 		}
 		at := t.pendingAt[u]
+		held := t.pendingHeld[u]
 		delete(t.pending, u)
 		delete(t.pendingAt, u)
+		delete(t.pendingHeld, u)
+		if !held {
+			t.headVoted = true
+		}
 		switch cur := t.votes[u]; {
 		case cur == nd:
 			t.voteAt[u] = maxTime(t.voteAt[u], at)
@@ -2716,11 +2741,7 @@ func (t *ChainTracker) published(old, s *feedState, pinsMoved bool) {
 		}
 		return
 	}
-	lag := 0
-	if len(s.pins) > 0 {
-		lag = len(s.pins) - 1 - s.view
-	}
-	telemetry.GaugeHandle(telemetry.MetricChainTrackerConfirmLagBlocks, t.projectId(), t.networkLabel()).Set(float64(lag))
+	t.setConfirmLag(s)
 	if h != nil && h != prev {
 		telemetry.GaugeHandle(telemetry.MetricNetworkSubscriptionLastHeadTimestamp, t.projectId(), t.networkLabel()).SetToCurrentTime()
 		// The state probes run on each change of the network-wide Head
@@ -2729,6 +2750,24 @@ func (t *ChainTracker) published(old, s *feedState, pinsMoved bool) {
 			p.latestChanged()
 		}
 	}
+}
+
+// setConfirmLag exports the network-wide tracker's confirm lag: 0 while
+// its network has no poll demand (spec §6.8 no alert from quiet), when no
+// poll moves the pins. It runs on the tracker only.
+func (t *ChainTracker) setConfirmLag(s *feedState) {
+	lag := 0
+	n, ok := t.network.(interface{ PollDemandActive() bool })
+	if len(s.pins) > 0 && (!ok || n.PollDemandActive()) {
+		lag = len(s.pins) - 1 - s.view
+	}
+	telemetry.GaugeHandle(telemetry.MetricChainTrackerConfirmLagBlocks, t.projectId(), t.networkLabel()).Set(float64(lag))
+}
+
+// Quieted sets the confirm lag again once the network lost its poll
+// demand: on the tracker, so it lands after any write that read demand.
+func (t *ChainTracker) Quieted() {
+	t.mb.put(trackerMsg{kind: msgCall, fn: func() { t.setConfirmLag(t.state.Load()) }})
 }
 
 // laneLabel is the tracker's lane as metrics label it: "all" for the
@@ -4546,12 +4585,20 @@ func (t *ChainTracker) observeNarrowAnchors(fin int64, vendor string, result []b
 	}
 }
 
+func init() {
+	common.RegisterVerifiedEmptyBlockFn(HasVerifiedEmptyBlock)
+}
+
 // HasVerifiedEmptyBlock reports whether the pinned header at the request's
 // block proves it has no transactions and used no gas, so its receipts and
-// traces are empty: its hash recomputes, its transactionsRoot is the
-// empty-trie root and its gasUsed is 0. Header fields alone prove it, since
-// source headers carry no transactions, but only fields the hash commits
-// to; a chain whose profile turns transactionsRootRecompute off may leave
+// traces are empty: its transactionsRoot is the empty-trie root and its
+// gasUsed is 0 (saysEmpty), fields its hash commits to when it recomputes.
+// On a chain where no header format has reproduced any block hash
+// (!headersVerified, e.g. Flow EVM), setting
+// integrity.trustUnverifiedEmptyBlockHeaders: true on the network waives the
+// hash recomputation and trusts those pinned fields alone; once any header on
+// the network verifies, neither a hash mismatch nor an unencodable copy is
+// trusted. A chain whose profile turns transactionsRootRecompute off may leave
 // system transactions out of the root, so it proves nothing there. It never
 // fetches.
 func HasVerifiedEmptyBlock(req *common.NormalizedRequest) bool {
@@ -4564,6 +4611,7 @@ func HasVerifiedEmptyBlock(req *common.NormalizedRequest) bool {
 		return false
 	}
 	jrq.RLockWithTrace(ctx)
+	method := jrq.Method
 	var ref string
 	if len(jrq.Params) > 0 {
 		ref, _ = jrq.Params[0].(string)
@@ -4572,12 +4620,31 @@ func HasVerifiedEmptyBlock(req *common.NormalizedRequest) bool {
 	if original, ok := req.EvmBlockRef().(string); ok && original != "" && original != "*" && (original[0] < '0' || original[0] > '9') {
 		return false
 	}
-	if _, ok := trimHexPrefix(ref); !ok || len(ref) < 3 {
+	digits, ok := trimHexPrefix(ref)
+	if !ok || len(ref) < 3 {
 		return false
 	}
-	number, err := common.HexToInt64(ref)
-	if err != nil || number < 0 {
-		return false
+	byHashOnly := strings.EqualFold(method, "debug_traceBlockByHash")
+	var (
+		useHash  bool
+		wantHash [32]byte
+		number   int64
+	)
+	if len(digits) == 64 {
+		if !decodeHex32(ref, &wantHash) {
+			return false
+		}
+		useHash = true
+	} else {
+		if byHashOnly {
+			// A by-hash request must supply a full 32-byte block hash; never
+			// reinterpret a short hex quantity as a block height.
+			return false
+		}
+		number, err = common.HexToInt64(ref)
+		if err != nil || number < 0 {
+			return false
+		}
 	}
 	n := req.Network()
 	groupKey := ""
@@ -4592,12 +4659,20 @@ func HasVerifiedEmptyBlock(req *common.NormalizedRequest) bool {
 	if t == nil {
 		return false
 	}
-	h := t.state.Load().pinAt(uint64(number))
-	if h == nil || !h.emptyTxs || t.fetch.bloom.prof().emptyOff || !h.hashRecomputes() {
+	var h *chainHeader
+	if useHash {
+		h = t.state.Load().pinByHash(wantHash)
+	} else {
+		h = t.state.Load().pinAt(uint64(number))
+	}
+	if h == nil || t.fetch.bloom.prof().emptyOff {
 		return false
 	}
-	gas, err := common.HexToInt64(h.parsed.GasUsed)
-	return err == nil && gas == 0
+	if proof, _ := t.headerProof(h); proof == "verified" {
+		vh := h.verifiedCopy.Load()
+		return vh != nil && vh.saysEmpty()
+	}
+	return h.saysEmpty() && !t.headersVerified().Load() && trustUnverifiedEmptyBlockHeaders(n)
 }
 
 // --- registry: one tracker per (network, group) ---

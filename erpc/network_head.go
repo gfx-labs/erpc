@@ -10,6 +10,7 @@ import (
 	"runtime/debug"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/erpc/erpc/architecture/evm"
@@ -47,11 +48,14 @@ func (n *Network) EvmHead(ctx context.Context, req *common.NormalizedRequest) co
 // of req gets that value, so retries, hedges, the cache key and
 // interpolation all see the same Latest. A request naming the finalized
 // tag starts the lane's finalized refresh and takes it at once (spec §6.4
-// Finality). A read of latest (evm.ReadsLatest), one naming the finalized
-// tag too, is the block clock's demand (§6.8); the first after W
-// without demand waits for the view to reach the idle edge's fetch,
-// before the cache: a cache hit is pinned to that Head too. A head number
-// never waits. A network-wide client request's
+// Finality). A read of latest (evm.ReadsLatest) is the block clock's
+// demand (§6.8); the first after W without demand waits for the view to
+// reach the idle edge's fetch, before the cache: a cache hit is pinned to
+// that Head too. A head number waits only on the first read after a quiet
+// spell (§6.8 poll demand); the first finalized-tag read after a quiet
+// spell also runs LatestRead alongside refreshFinalized so viewHead does
+// not clamp the fresh finalized height to the pre-spell Latest. A
+// network-wide client request's
 // Head is anchored to the cache's head (anchorHead); an internal one
 // (UpstreamPolicies other than Configured: tracker fetches, their cache
 // seeds, probes) takes the tracker's own Head, so it neither starts the
@@ -66,11 +70,37 @@ func (n *Network) requestHead(ctx context.Context, req *common.NormalizedRequest
 		req.ApplyDirectiveDefaults(n.cfg.DirectiveDefaults)
 	}
 	s := n.requestScope(ctx, req)
-	if evm.NamesFinalizedTag(ctx, req) {
+	finalized := evm.NamesFinalizedTag(ctx, req)
+	reads, number := evm.ReadsLatest(ctx, n, req)
+	t := n.laneTracker(s.sel)
+	if finalized && t != nil && t.AwaitingWakeHead() {
+		// viewHead clamps Finalized to Latest, so the first finalized read
+		// after a quiet spell needs a fresh Latest head alongside the
+		// finalized refresh; run both concurrently so the total wait is ≤ W.
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() {
+				if rec := recover(); rec != nil {
+					telemetry.MetricUnexpectedPanicTotal.WithLabelValues(
+						"wake-latest-read",
+						fmt.Sprintf("project:%s network:%s", n.projectId, n.networkId),
+						common.ErrorFingerprint(rec),
+					).Inc()
+					n.logger.Error().Interface("panic", rec).Str("stack", string(debug.Stack())).
+						Msg("unexpected panic while waiting for wake head")
+				}
+			}()
+			t.LatestRead(ctx, number || !reads)
+		}()
 		n.refreshFinalized(ctx, s.sel)
-	}
-	if reads, number := evm.ReadsLatest(ctx, n, req); reads {
-		if t := n.laneTracker(s.sel); t != nil {
+		wg.Wait()
+	} else {
+		if finalized {
+			n.refreshFinalized(ctx, s.sel)
+		}
+		if reads && t != nil {
 			t.LatestRead(ctx, number)
 		}
 	}
@@ -380,6 +410,20 @@ func (n *Network) startHeads() {
 	})
 }
 
+// upstreamJoined binds ups's state poller to the network's poll demand
+// (spec §6.8), a shadow upstream's too: its polls cost as much. A regular
+// upstream's head counters are then watched (watchHeadCounters).
+func (n *Network) upstreamJoined(ups *upstream.Upstream) {
+	if n.pollDemand != nil {
+		if p, ok := ups.EvmStatePoller().(*evm.EvmStatePoller); ok && !p.IsObjectNull() {
+			p.BindDemand(n.pollDemand)
+		}
+	}
+	if !ups.Config().IsShadow() {
+		n.watchHeadCounters(ups)
+	}
+}
+
 // watchHeadCounters makes every move of ups's head counters, by a poll, a
 // push or another instance, and every change of its chain-identity cordon,
 // which moves it in or out of the ceiling and the voters, mark its lanes
@@ -480,9 +524,9 @@ func (n *Network) refreshLane(l *servedTipLane) {
 	// The latest axis's lag is main's: the ballot's Freshest less the
 	// served Head. A lane without read demand stops its clock while the
 	// polls move the ballot, and its next read fetches a fresh head, so
-	// it lags by nothing a client reads.
+	// it lags by nothing a client reads, nor without poll demand (§6.8).
 	var freshest int64
-	if t != nil && t.ClockRuns() {
+	if t != nil && t.ClockRuns() && n.PollDemandActive() {
 		freshest = pick.Freshest
 	}
 	if l.gauges == nil {
@@ -630,7 +674,11 @@ func (n *Network) laneFinalized(l *servedTipLane, s tipScope, latest int64) int6
 		if l.gauges == nil {
 			l.gauges = n.bindLaneGauges(l.label)
 		}
-		l.gauges.finalized.observe(tip, pick.Freshest, l.finalized.age())
+		freshest := pick.Freshest
+		if !n.PollDemandActive() {
+			freshest = 0 // no lag without poll demand (§6.8)
+		}
+		l.gauges.finalized.observe(tip, freshest, l.finalized.age())
 	}
 	return tip
 }
@@ -1080,9 +1128,8 @@ func (n *Network) bandNext(ctx context.Context, req *common.NormalizedRequest, a
 // bandOrder orders ups for a sweep of block (spec §6.4 band sweep): fitter
 // gas caps first (when applicable), then those whose evidence may hold it
 // (mayHold), then by when each most likely holds it (ChainTracker.HoldAt),
-// then unmeasured, then only-lacked; equals by round trip (byRoundTrip).
+// then unmeasured, then only-lacked; equals stay in selection order.
 func (n *Network) bandOrder(req *common.NormalizedRequest, ups []common.Upstream, block, credit int64, fit gasFit) []common.Upstream {
-	n.byRoundTrip(ups)
 	t := n.laneTracker(selectorOf(req))
 	rank := make(map[string]holdRank, len(ups))
 	for _, u := range ups {
@@ -1107,8 +1154,8 @@ func (n *Network) bandOrder(req *common.NormalizedRequest, ups []common.Upstream
 
 // bandHolders is the next pick of an eth_getBlockByNumber above req's
 // Latest after a miss (spec §6.4 band): only the selectable routed upstreams
-// the leg has not tried whose evidence reaches the block (mayHold), fastest
-// first (byRoundTrip); nil with none, and the last answer is the request's.
+// the leg has not tried whose evidence reaches the block (mayHold), in
+// selection order; nil with none, and the last answer is the request's.
 // The first attempt's order can put such a holder behind (a syncing archive,
 // a stale hash vote); an upstream with no evidence of the block is no
 // holder to ask.
@@ -1123,7 +1170,6 @@ func (n *Network) bandHolders(ctx context.Context, req *common.NormalizedRequest
 	if len(next) == 0 {
 		return nil
 	}
-	n.byRoundTrip(next)
 	return reserveFrom(req, next, "no holder left for the band read")
 }
 
@@ -1531,7 +1577,7 @@ func (n *Network) byHashAboveLatest(ctx context.Context, req *common.NormalizedR
 // byHashBlock is the number of the block resp names when req is of the
 // by-hash family (byHashFamily), else 0.
 func byHashBlock(ctx context.Context, req *common.NormalizedRequest, resp *common.NormalizedResponse) int64 {
-	if resp == nil || resp.IsObjectNull(ctx) || resp.IsResultEmptyish(ctx) {
+	if resp == nil || resp.IsObjectNull(ctx) || resp.ResultPresence(ctx) != common.ResultPresent {
 		return 0
 	}
 	jrq, err := req.JsonRpcRequest(ctx)
