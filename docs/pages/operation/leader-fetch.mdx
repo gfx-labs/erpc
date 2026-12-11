@@ -144,10 +144,16 @@ When replicas compete for multiple network leases, each network independently ra
 8. **Head Mesh** (`database.sharedState.headMesh.enabled`): config validation rejects it together
    with any `leaderFetch.enabled`, in a network or in `networkDefaults`
    (`TestEvmLeaderFetchConfig/head_mesh_excludes_leader_fetch`). Both elect a replica to fetch
-   `latest`, the mesh per upstream and leader fetch per network. With both on, a mesh follower
-   answers the network leader's clock from a peer's header, so the leader neither fetches the
-   body `fullBlocks` seeds nor publishes the head. Pick one: leader fetch for full-block seeding
+   `latest`, the mesh per upstream and leader fetch per network. With both on, the network
+   leader's block clock skips an upstream's turn once it trusts a Head Mesh leader on another
+   replica (three on-time shared heads, `HeadMeshCovers` in `architecture/evm/head_mesh.go`), so
+   the network leader neither fetches the body `fullBlocks` seeds nor publishes the head. Pick
+   one: leader fetch for full-block seeding
    and fenced epochs, Head Mesh for per-upstream polling shared across deployments.
+9. **Poll demand** (`networks[].pollDemandCooldown`): it is per instance and gates the state
+   polls, not the leader's block clock. A leader that serves no client reads keeps fetching
+   `latest` (in full with `fullBlocks`) for followers that send demand, also after a quiet
+   spell on every replica (`TestLeaderFetch_FollowerDemandDrivesFullFetchAcrossQuietSpell`).
 
 ### Observability
 

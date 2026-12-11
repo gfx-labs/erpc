@@ -5,9 +5,10 @@ import "fmt"
 // validateHeadLeaderExclusive rejects database.sharedState.headMesh together
 // with any evm.chainTracker.leaderFetch. Each elects one replica to fetch
 // latest: the mesh per upstream, leader fetch per network. Together a
-// network has two leaders, and a mesh follower answers the network leader's
-// clock from a peer's header, so that leader neither fetches the block body
-// its fullBlocks seed needs nor publishes the head to its followers.
+// network has two leaders: the network leader's block clock leaves an
+// upstream's turn to a trusted mesh leader on another replica, so that
+// network leader neither fetches the block body its fullBlocks seed needs
+// nor publishes the head to its followers.
 func (c *Config) validateHeadLeaderExclusive() error {
 	if c.Database == nil || c.Database.SharedState == nil || !c.Database.SharedState.HeadMesh.IsEnabled() {
 		return nil
