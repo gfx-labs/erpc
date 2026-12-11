@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
+	"github.com/erpc/erpc/architecture/evm"
 	"github.com/erpc/erpc/common"
 	"github.com/erpc/erpc/data"
 	"github.com/erpc/erpc/test/chainsim"
@@ -48,13 +50,20 @@ type leaderNode struct {
 }
 
 // startSharedERPCServer is startTestERPCServer on a given shared-state
-// registry, so instances share it as replicas share redis.
+// registry, so instances share it as replicas share redis, and with the
+// config's EVM response cache when it has one.
 func startSharedERPCServer(t *testing.T, cfg *common.Config, ssr data.SharedStateRegistry) *leaderNode {
 	t.Helper()
 	logger := log.Logger
 	ctx, cancel := context.WithCancel(context.Background())
 	require.NoError(t, cfg.SetDefaults(&common.DefaultOptions{}))
-	e, err := NewERPC(ctx, &logger, ssr, nil, nil, cfg)
+	var cache *evm.EvmJsonRpcCache
+	if cfg.Database != nil && cfg.Database.EvmJsonRpcCache != nil {
+		var err error
+		cache, err = evm.NewEvmJsonRpcCache(ctx, &logger, cfg.Database.EvmJsonRpcCache)
+		require.NoError(t, err)
+	}
+	e, err := NewERPC(ctx, &logger, ssr, cache, nil, cfg)
 	stopERPCAtEnd(t, e, ctx)
 	require.NoError(t, err)
 	e.Bootstrap(ctx)
@@ -107,14 +116,15 @@ func (n *leaderNode) view() uint64 {
 }
 
 // leaderCluster is size instances on one memory shared state, each with
-// the same two http vendors of a 300ms chain; leader: leader fetch on.
+// the same two http vendors of a 300ms chain; leader: leader fetch on;
+// tune, when given, adjusts each instance's config.
 type leaderCluster struct {
 	chain   *chainsim.Chain
 	vendors []*chainsim.Vendor
 	nodes   []*leaderNode
 }
 
-func newLeaderCluster(t *testing.T, size int, leader bool) *leaderCluster {
+func newLeaderCluster(t *testing.T, size int, leader bool, tune ...func(*common.Config)) *leaderCluster {
 	chain := chainsim.NewChain(chainsim.Config{ChainID: 123, BlockTime: 300 * time.Millisecond, Seed: 11, History: 20})
 	t.Cleanup(chain.Close)
 	c := &leaderCluster{chain: chain}
@@ -145,6 +155,9 @@ func newLeaderCluster(t *testing.T, size int, leader bool) *leaderCluster {
 			sourceUpstream(c.vendors[1].ID, c.vendors[1].URL(), common.SubscriptionSourceOff))
 		cfg.Server.WaitBeforeShutdown = common.Duration(0).Ptr()
 		cfg.Server.WebSocket = &common.WebSocketServerConfig{}
+		for _, fn := range tune {
+			fn(cfg)
+		}
 		n := startSharedERPCServer(t, cfg, ssr)
 		c.nodes = append(c.nodes, n)
 		t.Cleanup(func() {
@@ -329,4 +342,111 @@ func TestLeaderFetch_StaleLeaderFallsBack(t *testing.T) {
 	at := follower.view()
 	require.Eventually(t, func() bool { return follower.view() >= at+3 }, 5*time.Second, 20*time.Millisecond,
 		"the follower's own clock moves its view")
+}
+
+// Poll demand is per instance: a leader that serves no client reads keeps
+// running the block clock for followers that do, at about one full latest
+// fetch a block, and so does it after a quiet spell on every instance. A
+// follower then reads the seeded body from the shared response cache.
+func TestLeaderFetch_FollowerDemandDrivesFullFetchAcrossQuietSpell(t *testing.T) {
+	mr := miniredis.RunT(t)
+	c := newLeaderCluster(t, 3, true, func(cfg *common.Config) {
+		nw := cfg.Projects[0].Networks[0]
+		nw.Evm.ChainTracker.LeaderFetch.FullBlocks = true
+		nw.PollDemandCooldown = common.Duration(400 * time.Millisecond)
+		// A poll tick is where demand lapses: tick often enough to see it.
+		for _, u := range cfg.Projects[0].Upstreams {
+			u.Evm.StatePollerInterval = common.Duration(500 * time.Millisecond)
+		}
+		cfg.Database = &common.DatabaseConfig{EvmJsonRpcCache: &common.CacheConfig{
+			Connectors: []*common.ConnectorConfig{{
+				Id: "shared", Driver: common.DriverRedis,
+				Redis: &common.RedisConnectorConfig{
+					Addr: mr.Addr(), ConnPoolSize: 5,
+					InitTimeout: common.Duration(2 * time.Second),
+					GetTimeout:  common.Duration(2 * time.Second),
+					SetTimeout:  common.Duration(2 * time.Second),
+				},
+			}},
+			Policies: []*common.CachePolicyConfig{{
+				Network: "*", Method: "eth_getBlockBy*", Finality: common.DataFinalityStateUnfinalized,
+				Connector: "shared", TTL: common.FixedDuration(time.Minute),
+			}},
+		}}
+	})
+	// chainsim serves transaction hashes whatever the full flag asks, which
+	// a full poll rejects: empty blocks answer the same either way.
+	empty := make([]chainsim.Kind, 400)
+	c.chain.Plan(empty...)
+	c.chain.Start()
+	all := func(int) bool { return true }
+	require.Eventually(t, func() bool { return len(c.leaders(all)) == 1 }, 10*time.Second, 20*time.Millisecond, "one leader")
+	leader := c.nodes[c.leaders(all)[0]]
+	followers := func(i int) bool { return c.nodes[i] != leader }
+
+	measure := func(phase string) {
+		ctx, cancel := context.WithCancel(context.Background())
+		wg := c.readAll(t, ctx, followers)
+		time.Sleep(2 * time.Second) // the woken clocks fit the chain's phase
+		from, start := time.Now(), c.chain.Tip().Number
+		time.Sleep(4 * time.Second)
+		to, end := time.Now(), c.chain.Tip().Number
+		cancel()
+		wg.Wait()
+		var calls, full int
+		for _, v := range c.vendors {
+			for _, call := range v.LatestCalls(from, to) {
+				calls++
+				if call.Full {
+					full++
+				}
+			}
+		}
+		blocks := float64(end - start)
+		t.Logf("%s: %d latest calls, %d full, over %.0f blocks", phase, calls, full, blocks)
+		require.Positive(t, blocks)
+		require.False(t, leader.nw.PollDemandActive(), "%s: the leader served no client read", phase)
+		require.Equal(t, []int{c.leaders(all)[0]}, c.leaders(all), "%s: the lease stays put", phase)
+		// Only the leader's fetches are full; the followers' state polls,
+		// at this test's short interval, add hashes-only ones.
+		require.LessOrEqual(t, float64(full)/blocks, 1.5, "%s: about one full fetch a block for the cluster", phase)
+		require.GreaterOrEqual(t, float64(full)/blocks, 0.4, "%s: the leader's clock keeps running", phase)
+	}
+	measure("before the quiet spell")
+
+	require.Eventually(t, func() bool {
+		for _, n := range c.nodes {
+			if n.nw.PollDemandActive() {
+				return false
+			}
+		}
+		return true
+	}, 5*time.Second, 20*time.Millisecond, "every instance goes quiet without reads")
+	time.Sleep(time.Second)
+	measure("after the quiet spell")
+
+	// The leader's own view head came from its full fetch: a follower's
+	// full read of it is a cache hit, no vendor sees the number.
+	head := leader.view()
+	require.Positive(t, head)
+	from := time.Now()
+	var follower *leaderNode
+	for _, n := range c.nodes {
+		if n != leader {
+			follower = n
+			break
+		}
+	}
+	body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x%x",true]}`, head)
+	require.Eventually(t, func() bool {
+		resp, err := http.Post(fmt.Sprintf("http://%s/test_ws/evm/123", follower.addr), "application/json", bytes.NewReader([]byte(body)))
+		if err != nil {
+			return false
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode == http.StatusOK
+	}, 2*time.Second, 50*time.Millisecond)
+	for _, v := range c.vendors {
+		require.Zero(t, v.NumberCalls(head, true, from, time.Now()), "the seeded block is served from the shared cache")
+	}
 }

@@ -131,6 +131,7 @@ type Vendor struct {
 type LatestCall struct {
 	At      time.Time
 	Refused bool // RefuseLatest refused it
+	Full    bool // asked for full transaction objects
 }
 
 type wsConn struct {
@@ -939,7 +940,7 @@ func (v *Vendor) answer(method string, params []interface{}) (interface{}, *rpcE
 		var b *Block
 		switch tag {
 		case "latest", "pending":
-			v.latestCalls = append(v.latestCalls, LatestCall{At: time.Now(), Refused: f.RefuseLatest})
+			v.latestCalls = append(v.latestCalls, LatestCall{At: time.Now(), Refused: f.RefuseLatest, Full: len(params) > 1 && params[1] == true})
 			if f.RefuseLatest {
 				return nil, &rpcError{Code: -32000, Message: "latest block tag not supported"}
 			}
