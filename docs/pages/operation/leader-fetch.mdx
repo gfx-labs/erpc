@@ -159,7 +159,8 @@ When replicas compete for multiple network leases, each network independently ra
 
 - `erpc_leader_fetch_role{project,network}`: 1 while this replica leads, else 0. Sum across
   replicas should be 1.
-- `erpc_leader_fetch_transitions_total{project,network,event}`: `acquired`, `lost`.
+- `erpc_leader_fetch_transitions_total{project,network,event}`: `acquired`, `lost`, `yielded`
+  (released to a better-ranked contender).
 - `erpc_leader_fetch_heads_total{project,network,outcome}`: leader `published`,
   `publish_failed`; follower `accepted`, `rejected`, `fenced`, `malformed`,
   `unknown_upstream`.

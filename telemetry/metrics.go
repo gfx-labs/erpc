@@ -358,11 +358,11 @@ var (
 	}, []string{"project", "network"})
 
 	// MetricLeaderFetchTransitionsTotal counts leader fetch role changes,
-	// by event: acquired, lost.
+	// by event: acquired, lost, yielded (handed to a better-ranked contender).
 	MetricLeaderFetchTransitionsTotal = DefineCounter(prometheus.CounterOpts{
 		Namespace: "erpc",
 		Name:      "leader_fetch_transitions_total",
-		Help:      "Leader fetch role changes of this instance, by event (acquired, lost).",
+		Help:      "Leader fetch role changes of this instance, by event (acquired, lost, yielded).",
 	}, []string{"project", "network", "event"})
 
 	// MetricLeaderFetchHeadsTotal counts leader fetch heads: on the leader
